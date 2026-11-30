@@ -344,12 +344,16 @@ struct WindowChrome: NSViewRepresentable {
         DispatchQueue.main.async { apply(nsView.window) }
     }
 
+    /// Roda a cada atualização do SwiftUI, que acontece o tempo todo (estado das
+    /// sessões). Só grava o que mudou: reescrever essas propriedades refaz o
+    /// layout da barra de título, e isso no meio da animação de tela cheia ou de
+    /// zoom da janela atrapalha a transição.
     private func apply(_ w: NSWindow?) {
         guard let w else { return }
-        w.titlebarAppearsTransparent = true
-        w.titleVisibility = .hidden
-        w.backgroundColor = color
-        w.toolbar?.showsBaselineSeparator = false
+        if !w.titlebarAppearsTransparent { w.titlebarAppearsTransparent = true }
+        if w.titleVisibility != .hidden { w.titleVisibility = .hidden }
+        if w.backgroundColor != color { w.backgroundColor = color }
+        if let toolbar = w.toolbar, toolbar.showsBaselineSeparator { toolbar.showsBaselineSeparator = false }
     }
 }
 
