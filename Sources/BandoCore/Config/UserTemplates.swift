@@ -28,6 +28,7 @@ public enum UserTemplates {
     #   busy        regex do texto na tela quando está trabalhando (status output)
     #   waiting     regex do texto quando pede permissão/resposta (status output)
     #   idle_after  segundos sem saída até checar o estado (padrão 4)
+    #   resume_missing  regex do aviso de conversa não encontrada no resume (abre conversa nova)
     #   version     argumentos para mostrar a versão (padrão ["--version"])
     #   install     comando de instalação mostrado quando falta a CLI
     #   update      comando para atualizar a CLI (sem ele, roda install de novo)

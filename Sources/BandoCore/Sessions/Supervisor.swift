@@ -55,12 +55,39 @@ public final class Supervisor: @unchecked Sendable {
             if status != 0 { banner("setup saiu com código \(status); continuando") }
         }
 
+        var (code, agent) = launch(session, resume: resume, withoutTask: false)
+        // A conversa a retomar sumiu (transcript apagado ou projeto movido de pasta):
+        // em vez de parar em erro, abre uma conversa nova no mesmo worktree.
+        // Só olha o fim da tela: é onde o agente deixa o aviso ao sair.
+        if resume, forkFrom == nil, promptOverride == nil, code != 0,
+           let pattern = agent.resumeMissing, let regex = try? Regex(pattern),
+           let screen = (try? Tmux(server: tmuxServer))?.capture(paneTarget, lines: 40) {
+            let tail = screen.split(separator: "\n", omittingEmptySubsequences: true).suffix(5).joined(separator: "\n")
+            if tail.firstMatch(of: regex) != nil {
+                banner("a conversa anterior não existe mais no \(agent.name); abrindo uma conversa nova")
+                try? service.record(session.id, kind: "resume-missing", detail: "conversa anterior não encontrada; abriu uma nova")
+                (code, agent) = launch(session, resume: false, withoutTask: true)
+            }
+        }
+        if code == 0 {
+            try? service.transition(session.id, to: .exited, kind: "exit", exitCode: 0)
+        } else {
+            try? service.transition(session.id, to: .error, kind: "exit", detail: "saiu com código \(code)", exitCode: code)
+        }
+        banner("\(agent.name) saiu (código \(code)). Este terminal continua no worktree. Para retomar: bando resume \(session.shortId)")
+        execShell(cwd: session.worktreePath)
+    }
+
+    /// Monta o plano, inicia o agente e espera ele sair. Devolve o código de
+    /// saída e o agente.
+    func launch(_ session: Session, resume: Bool, withoutTask: Bool) -> (code: Int, agent: AgentDefinition) {
         let plan: LaunchPlan
         let agent: AgentDefinition
         let env: [String: String]
         var proxyPid: pid_t = 0
         do {
-            let built = try service.launchPlan(for: session, resume: resume, forkFrom: forkFrom, promptOverride: promptOverride)
+            let built = try service.launchPlan(for: session, resume: resume, forkFrom: forkFrom,
+                                                promptOverride: promptOverride, withoutTask: withoutTask)
             if built.0.proxy != nil {
                 // Compressor: proxy local numa porta livre, só enquanto o agente roda.
                 let started = try startProxy(built.0, session: session)
@@ -89,7 +116,7 @@ public final class Supervisor: @unchecked Sendable {
         // Título em segundo plano, pelo agente e provider da sessão (mesmo
         // ambiente do agente): responde em segundos enquanto o agente trabalha.
         // Só na primeira subida e com nome provisório.
-        if !resume && !session.customName {
+        if !resume && !withoutTask && !session.customName {
             let service = self.service, id = session.id, titleEnv = env
             // Agente que escreve o próprio título no terminal: espera uma vez,
             // dá tempo de ele nomear a conversa e só gera se não nomeou.
@@ -133,14 +160,7 @@ public final class Supervisor: @unchecked Sendable {
 
         stopProxy(proxyPid)
         watcher?.stop()
-        let code = Int(status)
-        if code == 0 {
-            try? service.transition(session.id, to: .exited, kind: "exit", exitCode: 0)
-        } else {
-            try? service.transition(session.id, to: .error, kind: "exit", detail: "saiu com código \(code)", exitCode: code)
-        }
-        banner("\(agent.name) saiu (código \(code)). Este terminal continua no worktree. Para retomar: bando resume \(session.shortId)")
-        execShell(cwd: session.worktreePath)
+        return (Int(status), agent)
     }
 
     // MARK: - Processo filho
