@@ -608,8 +608,11 @@ public final class SessionService: @unchecked Sendable {
     }
 
     /// Plano de lançamento do agente para esta sessão (usado pelo `bando run`).
+    /// `withoutTask`: conversa nova sem reenviar a tarefa original da sessão (usado
+    /// quando a conversa a retomar não existe mais).
     public func launchPlan(for s: Session, resume: Bool, forkFrom: String? = nil,
-                           promptOverride: String? = nil) throws -> (LaunchPlan, AgentDefinition, assignedId: String?) {
+                           promptOverride: String? = nil,
+                           withoutTask: Bool = false) throws -> (LaunchPlan, AgentDefinition, assignedId: String?) {
         let agent = try config.agent(s.agent)
         let provider = try s.provider.map { try config.provider($0) }
         var mode: LaunchRequest.Mode = .fresh
@@ -639,7 +642,7 @@ public final class SessionService: @unchecked Sendable {
         let mcp = agent.mcp.map {
             McpLaunch.build(servers, adapter: $0, runDir: paths.stateDir.appendingPathComponent("run"), sessionId: s.id)
         } ?? McpLaunch()
-        var effectivePrompt = promptOverride ?? (mode == .fresh ? s.prompt : nil)
+        var effectivePrompt = promptOverride ?? (mode == .fresh && !withoutTask ? s.prompt : nil)
         if let teamId = s.teamId, let team = try? store.team(teamId) {
             let members = (try? store.sessions(inTeam: teamId)) ?? [s]
             let edges = (try? store.edges(inTeam: teamId)) ?? []

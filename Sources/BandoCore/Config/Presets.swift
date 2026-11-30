@@ -44,6 +44,8 @@ public enum Presets {
     prompt   = ["{prompt}"]
     resume   = ["--resume", "{native_id}"]
     continue = ["--continue"]
+    # Conversa apagada ou de outra pasta: o Claude sai com código 1 e esta frase.
+    resume_missing = 'No conversation found with session ID'
     model    = ["--model", "{model}"]
     # Texto que aparece enquanto trabalha. Com hooks o estado vem deles; aqui serve
     # para o envio das equipes não reforçar o Enter com o agente já rodando.

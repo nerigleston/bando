@@ -56,6 +56,26 @@ struct SessionServiceTests {
         #expect(semProvider.model == nil)
     }
 
+    @Test("conversa sumida: o plano de conversa nova não reenvia a tarefa original")
+    func missingConversationOpensNewWithoutTask() throws {
+        let dir = try folder("sumida")
+        let project = try service.ensureProject(at: dir.path)
+        let s = try service.create(.init(project: project, prompt: "tarefa original", agent: "claude", startNow: false))
+        try service.setNativeId(s.id, nativeId: "antiga")
+        let saved = try #require(try service.store.session(s.id))
+
+        let (resumed, agent, _) = try service.launchPlan(for: saved, resume: true)
+        #expect(resumed.argv.contains("antiga"))
+        let pattern = try #require(agent.resumeMissing)
+        #expect("No conversation found with session ID: antiga".firstMatch(of: try Regex(pattern)) != nil)
+
+        let (fresh, _, newId) = try service.launchPlan(for: saved, resume: false, withoutTask: true)
+        #expect(!fresh.argv.contains("antiga"))
+        #expect(!fresh.argv.contains("tarefa original"))
+        #expect(fresh.pendingKeys == nil)
+        #expect(fresh.argv.contains(try #require(newId)))
+    }
+
     @Test("repositório git: a sessão ganha worktree e branch próprios")
     func gitRepoGetsWorktree() throws {
         let repo = try folder("repo")

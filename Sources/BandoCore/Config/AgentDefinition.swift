@@ -44,6 +44,9 @@ public struct AgentDefinition: Sendable, Equatable {
     public var mcp: McpAdapter?
     public var busy: String?
     public var waiting: String?
+    /// Regex do texto que o agente imprime quando a conversa pedida no resume não
+    /// existe mais. Com ela, o Bando abre uma conversa nova em vez de parar em erro.
+    public var resumeMissing: String? = nil
     /// Segundos sem saída até considerar que o agente parou.
     public var idleAfter: Int
     public var versionArgs: [String]
@@ -95,6 +98,7 @@ struct AgentEntry: Codable, Sendable {
     var mcp: McpAdapter?
     var busy: String?
     var waiting: String?
+    var resumeMissing: String?
     var idleAfter: Int?
     var version: [String]?
     var install: String?
@@ -118,6 +122,7 @@ struct AgentEntry: Codable, Sendable {
         case assignId = "assign_id"
         case modelConfig = "model_config"
         case nativeProvider = "native_provider"
+        case resumeMissing = "resume_missing"
     }
 
     /// Campos de `override` vencem; os ausentes ficam com o valor de `self`.
@@ -140,6 +145,7 @@ struct AgentEntry: Codable, Sendable {
             mcp: o.mcp ?? mcp,
             busy: o.busy ?? busy,
             waiting: o.waiting ?? waiting,
+            resumeMissing: o.resumeMissing ?? resumeMissing,
             idleAfter: o.idleAfter ?? idleAfter,
             version: o.version ?? version,
             install: o.install ?? install,
@@ -161,7 +167,8 @@ struct AgentEntry: Codable, Sendable {
         }
         // Sem regex, o modo output se comporta como silence.
         let status = status ?? .silence
-        for (field, pattern) in [("busy", busy), ("waiting", waiting), ("terminal_title", terminalTitle)] {
+        for (field, pattern) in [("busy", busy), ("waiting", waiting), ("terminal_title", terminalTitle),
+                                 ("resume_missing", resumeMissing)] {
             if let pattern, (try? Regex(pattern)) == nil {
                 throw ConfigError.invalidRegex(section: "agents.\(id)", field: field, pattern: pattern)
             }
@@ -191,6 +198,7 @@ struct AgentEntry: Codable, Sendable {
             mcp: mcp,
             busy: busy,
             waiting: waiting,
+            resumeMissing: resumeMissing,
             idleAfter: idleAfter ?? 4,
             versionArgs: version ?? ["--version"],
             install: install,
