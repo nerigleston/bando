@@ -1,5 +1,10 @@
 # Mudanças
 
+## 0.1.43
+
+- Retomar uma sessão do Claude Code cuja conversa não existe mais (transcript apagado de `~/.claude/projects` ou projeto movido de pasta) abre uma conversa nova na mesma pasta, sem reenviar a tarefa original. Antes a sessão ficava em "saiu com código 1" e cada "Retomar sessão" falhava de novo. O histórico da sessão registra o evento `resume-missing`.
+- Campo opcional `resume_missing` no agente: regex do aviso que ele imprime quando a conversa pedida no resume não existe.
+
 ## 0.1.42
 
 - Modo Orquestrador multi-agente: equipes com papéis, agentes, providers e modelos diferentes no mesmo projeto, modelos de equipe (`catalog/teams.toml`, `~/.config/bando/teams.toml`), comando `bando team` e uma ponte MCP (`bando mcp-bridge`) pela qual o orquestrador lista, cria, delega, lê e para membros. Contribuição de @GabaDev2412 (#10).
