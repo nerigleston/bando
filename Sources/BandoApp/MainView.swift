@@ -101,6 +101,7 @@ struct LeadingItems: View {
             }
             .foregroundStyle(p.text)
         }
+        .background(WindowDragArea())
         .environment(\.palette, model.palette)
     }
 }
@@ -162,6 +163,7 @@ struct TrailingItems: View {
             .buttonStyle(.plain).pointerCursor()
             .tooltip("Ajustes (⌘,)")
         }
+        .background(WindowDragArea())
         .environment(\.palette, p)
     }
 }
