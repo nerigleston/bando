@@ -1,5 +1,10 @@
 # Mudanças
 
+## 0.1.44
+
+- Clique duplo na barra de cima maximiza a janela em toda a barra, e arrastar também. O espaço vazio entre os botões dos itens da barra não chegava ao macOS como barra de título, então o clique duplo só pegava nos vãos entre os itens. A ação segue a preferência do sistema (minimizar, nenhuma ou maximizar), e cliques rápidos seguidos contam como pares de clique duplo.
+- A janela deixa de reescrever as propriedades da barra de título a cada atualização da tela, inclusive durante a animação de tela cheia.
+
 ## 0.1.43
 
 - Retomar uma sessão do Claude Code cuja conversa não existe mais (transcript apagado de `~/.claude/projects` ou projeto movido de pasta) abre uma conversa nova na mesma pasta, sem reenviar a tarefa original. Antes a sessão ficava em "saiu com código 1" e cada "Retomar sessão" falhava de novo. O histórico da sessão registra o evento `resume-missing`.
