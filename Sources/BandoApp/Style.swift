@@ -357,13 +357,31 @@ struct WindowChrome: NSViewRepresentable {
     }
 }
 
-/// Área que arrasta a janela (fundo da barra superior). Clique duplo maximiza,
-/// como na barra de título do sistema.
+/// Área que arrasta a janela (fundo dos itens da barra superior). Clique duplo
+/// faz o que o sistema faz na barra de título (Ajustes do Sistema > Mesa e Dock).
+///
+/// Os itens da barra são views do SwiftUI dentro da barra de ferramentas: o
+/// espaço vazio entre os botões deles não chega ao macOS como barra de título,
+/// então sem esta área o arrastar e o clique duplo só funcionavam nos vãos
+/// entre os itens.
 struct WindowDragArea: NSViewRepresentable {
     final class DragView: NSView {
         override var mouseDownCanMoveWindow: Bool { true }
         override func mouseDown(with event: NSEvent) {
-            if event.clickCount == 2 { window?.zoom(nil) } else { window?.performDrag(with: event) }
+            // Cliques rápidos seguidos contam 3, 4...: cada par é um clique duplo.
+            if event.clickCount >= 2 {
+                if event.clickCount % 2 == 0 { doubleClickAction() }
+            } else {
+                window?.performDrag(with: event)
+            }
+        }
+
+        private func doubleClickAction() {
+            switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+            case "Minimize": window?.miniaturize(nil)
+            case "None": break
+            default: window?.zoom(nil)
+            }
         }
     }
     func makeNSView(context: Context) -> NSView { DragView() }
