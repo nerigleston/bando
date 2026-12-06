@@ -175,6 +175,15 @@ public final class BandoStore: Sendable {
                 t.add(column: "interactionCount", .integer).notNull().defaults(to: 0)
             }
         }
+        // Quem espera o retorno de cada membro: o Bando entrega o resultado ao
+        // delegante quando o membro termina a vez (sem o orquestrador consultar).
+        m.registerMigration("v10-team-report") { db in
+            try db.alter(table: "session") { t in t.add(column: "reportTo", .text) }
+        }
+        // Outro lado de uma comunicação entre agentes (quem delegou, quem leu, quem recebeu o retorno).
+        m.registerMigration("v11-event-peer") { db in
+            try db.alter(table: "event") { t in t.add(column: "peerId", .text) }
+        }
         return m
     }
 
@@ -239,7 +248,8 @@ public final class BandoStore: Sendable {
     public func events(forSessionIds sessionIds: [String], kinds: [String]? = nil, limit: Int = 50) throws -> [SessionEvent] {
         guard !sessionIds.isEmpty else { return [] }
         return try pool.read { db in
-            var query = SessionEvent.filter(sessionIds.contains(Column("sessionId")))
+            // Conta também o evento em que a sessão é o outro lado da conversa (`peerId`).
+            var query = SessionEvent.filter(sessionIds.contains(Column("sessionId")) || sessionIds.contains(Column("peerId")))
             if let kinds, !kinds.isEmpty {
                 query = query.filter(kinds.contains(Column("kind")))
             }

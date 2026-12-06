@@ -253,6 +253,11 @@ final class AppModel {
     private func handleFocusOrWake() {
         canvasFocusEpoch &+= 1
         refreshSessions()
+        // Voltou do Terminal onde mandou atualizar uma CLI: relê as versões. Segue
+        // tentando a cada volta até ver mudança, por no máximo 15 minutos.
+        if let since = cliChangePendingSince {
+            if Date().timeIntervalSince(since) > 900 { cliChangePendingSince = nil } else { refreshAvailability(minimumAge: 3) }
+        }
         guard let service, sessions.contains(where: \.status.isLive) else { return }
         Task.detached(priority: .utility) {
             try? service.reconcile()
@@ -311,19 +316,51 @@ final class AppModel {
             }
             // Versões de cada CLI em segundo plano (cada uma leva até ~1 s).
             let agents = result.0.config.sortedAgents
+            lastAvailabilityProbe = Date()
             Task.detached(priority: .utility) {
-                let probed = LockedBox([String: AgentAvailability]())
-                DispatchQueue.concurrentPerform(iterations: agents.count) { i in
-                    let a = agents[i].availability(probeVersion: true)
-                    probed.mutate { $0[a.agent.id] = a }
-                }
-                let value = probed.value
+                let value = Self.probeAvailability(agents)
                 await MainActor.run { self.availability = value }
             }
         } catch {
             loadError = error.localizedDescription
         }
     }
+
+    /// Caminho e versão de cada CLI, em paralelo (cada uma pode levar ~1 s).
+    nonisolated static func probeAvailability(_ agents: [AgentDefinition]) -> [String: AgentAvailability] {
+        let probed = LockedBox([String: AgentAvailability]())
+        DispatchQueue.concurrentPerform(iterations: agents.count) { i in
+            let a = agents[i].availability(probeVersion: true)
+            probed.mutate { $0[a.agent.id] = a }
+        }
+        return probed.value
+    }
+
+    /// Relê o PATH do shell e a versão de cada CLI. A CLI pode ter sido instalada ou
+    /// atualizada fora do app (no Terminal, por brew, npm ou pelo próprio agente), e sem
+    /// isso o Bando seguiria mostrando e abrindo a cópia que achou na primeira leitura.
+    /// `minimumAge` evita repetir a leitura quando ela acabou de acontecer.
+    func refreshAvailability(minimumAge: TimeInterval = 0) {
+        guard !refreshingAvailability, let agents = config?.sortedAgents else { return }
+        if let last = lastAvailabilityProbe, Date().timeIntervalSince(last) < minimumAge { return }
+        refreshingAvailability = true
+        lastAvailabilityProbe = Date()
+        Task.detached(priority: .utility) {
+            ExecutableLocator.shared.refresh()
+            let value = Self.probeAvailability(agents)
+            await MainActor.run {
+                let changed = value.mapValues { [$0.path, $0.version] } != self.availability.mapValues { [$0.path, $0.version] }
+                self.availability = value
+                self.refreshingAvailability = false
+                // Mudou: o que o usuário rodou no Terminal já terminou.
+                if changed { self.cliChangePendingSince = nil }
+            }
+        }
+    }
+
+    /// Chamado quando o app manda instalar ou atualizar uma CLI num Terminal à parte.
+    /// Ao voltar para o Bando, as versões são relidas.
+    func noteCliChangeStarted() { cliChangePendingSince = Date() }
 
     /// Releitura rápida das sessões e projetos (chamada a cada aviso).
     func refreshSessions() {
@@ -334,7 +371,7 @@ final class AppModel {
         teamEdges = (try? store.allTeamEdges()) ?? []
         if let tid = selectedTeamId, !teams.contains(where: { $0.id == tid }) { selectedTeamId = nil }
         if selectedTeamId == nil { selectedTeamId = teams.first?.id }
-        let teamKinds = ["team-delegate", "team-handoff", "team-read", "team-return"]
+        let teamKinds = ["team-delegate", "team-handoff", "team-read", "team-return", "team-report"]
         var groupedEvents: [String: [SessionEvent]] = [:]
         for t in teams {
             let memberIds = fresh.filter { $0.teamId == t.id }.map(\.id)
@@ -364,6 +401,10 @@ final class AppModel {
     /// dentro do desenho reentra no ciclo de atualização e derruba o app).
     var liveTmux: [String: Set<String>] = [:]
     @ObservationIgnored private var tmuxRefreshing = false
+    @ObservationIgnored private var refreshingAvailability = false
+    @ObservationIgnored private var lastAvailabilityProbe: Date?
+    /// Quando o usuário mandou instalar/atualizar uma CLI e ainda não se viu mudança.
+    @ObservationIgnored private var cliChangePendingSince: Date?
 
     /// Pede um título novo ao modelo (vale também para nome dado pelo usuário:
     /// pedir de novo é a forma de voltar ao nome automático).
@@ -914,8 +955,9 @@ extension AppModel {
         teamEvents[teamId] ?? []
     }
 
+    /// Última comunicação em que a sessão participou, de qualquer lado (quem delegou ou quem recebeu).
     func latestTeamInteraction(for sessionId: String, in teamId: String) -> SessionEvent? {
-        teamActivity(for: teamId).first { $0.sessionId == sessionId }
+        teamActivity(for: teamId).first { $0.sessionId == sessionId || $0.peerId == sessionId }
     }
 
     func createTeam(_ req: TeamService.CreateTeamRequest) {

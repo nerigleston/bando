@@ -156,6 +156,8 @@ public struct Session: Codable, Sendable, Identifiable, Hashable, FetchableRecor
     public var canvasWidth: Double?
     /// Altura personalizada do nó no Canvas (nil = padrão).
     public var canvasHeight: Double?
+    /// Sessão que delegou a tarefa em andamento e espera o retorno (nil = ninguém espera).
+    public var reportTo: String?
 
     public init(id: String = UUID().uuidString.lowercased(), projectId: String, name: String, prompt: String?,
                 agent: String, provider: String?, model: String?, worktreePath: String, branch: String?,
@@ -183,9 +185,13 @@ public struct SessionEvent: Codable, Sendable, FetchableRecord, MutablePersistab
     public var status: SessionStatus?
     public var detail: String?
     public var at: Date
+    /// Outro lado da comunicação entre agentes (nil nos demais eventos).
+    public var peerId: String?
 
-    public init(sessionId: String, kind: String, status: SessionStatus? = nil, detail: String? = nil, at: Date = Date()) {
+    public init(sessionId: String, kind: String, status: SessionStatus? = nil, detail: String? = nil,
+                at: Date = Date(), peerId: String? = nil) {
         self.sessionId = sessionId; self.kind = kind; self.status = status; self.detail = detail; self.at = at
+        self.peerId = peerId
     }
 
     public mutating func didInsert(_ inserted: InsertionSuccess) { id = inserted.rowID }

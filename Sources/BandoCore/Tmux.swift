@@ -76,6 +76,8 @@ public struct Tmux: Sendable {
     /// e mandaria o pedido pela metade.
     public func send(_ name: String, text: String, enter: Bool = true) throws {
         let multiline = text.contains("\n") || text.contains("\r")
+        // Tela antes da colagem: serve para perceber quando o agente processou o texto.
+        let before = multiline && enter ? capture("=\(name):", lines: 14) : ""
         if multiline {
             try paste(name, text: text)
         } else {
@@ -86,7 +88,11 @@ public struct Tmux: Sendable {
         // e um Enter imediato vira quebra de linha. Uma pausa curta resolve;
         // depois de uma colagem a janela é maior (~500 ms no Codex e no Antigravity).
         if enter {
-            Thread.sleep(forTimeInterval: multiline ? 0.85 : 0.25)
+            if multiline {
+                settleAfterPaste(name, screenBefore: before)
+            } else {
+                Thread.sleep(forTimeInterval: 0.25)
+            }
             _ = try tmux(["send-keys", "-t", "=\(name):", "Enter"])
         }
     }
@@ -108,19 +114,38 @@ public struct Tmux: Sendable {
     /// `busy` é o padrão do catálogo que mostra o agente trabalhando (aí não reforça).
     public func sendInstruction(_ name: String, text: String, busy: Regex<AnyRegexOutput>?) throws {
         let usePaste = text.contains("\n") || text.contains("\r") || text.count > 120
+        // Tela antes da colagem: serve para perceber quando o agente processou o texto.
+        let before = usePaste ? capture("=\(name):", lines: 14) : ""
         if usePaste { try paste(name, text: text) } else {
             let r = try tmux(["send-keys", "-t", "=\(name):", "-l", text])
             guard r.ok else { throw BandoError.command("tmux send-keys", r.stderr) }
         }
-        Thread.sleep(forTimeInterval: usePaste ? 0.85 : (text.count > 40 ? 0.5 : 0.25))
+        if usePaste {
+            settleAfterPaste(name, screenBefore: before)
+        } else {
+            Thread.sleep(forTimeInterval: text.count > 40 ? 0.5 : 0.25)
+        }
         _ = try tmux(["send-keys", "-t", "=\(name):", "Enter"])
         guard usePaste else { return }
-        for _ in 0..<2 {
-            Thread.sleep(forTimeInterval: 0.45)
+        for attempt in 0..<2 {
+            Thread.sleep(forTimeInterval: attempt == 0 ? 0.3 : 0.45)
             let screen = capture("=\(name):", lines: 14)
             guard Self.shouldRetrySubmit(prompt: text, captured: screen, busy: busy) else { break }
             Thread.sleep(forTimeInterval: 0.35)
             _ = try tmux(["send-keys", "-t", "=\(name):", "Enter"])
+        }
+    }
+
+    /// Espera o agente processar a colagem antes do Enter: a tela precisa mudar
+    /// (colagem aparecendo ou virando "[Pasted text]") e a janela pós-colagem dos
+    /// agentes (~500 ms) precisa passar. Sem mudança na tela, vai até o limite.
+    func settleAfterPaste(_ name: String, screenBefore: String, minimum: TimeInterval = 0.55, maximum: TimeInterval = 1.2) {
+        let started = Date()
+        while true {
+            let elapsed = Date().timeIntervalSince(started)
+            if elapsed >= maximum { return }
+            if elapsed >= minimum, capture("=\(name):", lines: 14) != screenBefore { return }
+            Thread.sleep(forTimeInterval: 0.05)
         }
     }
 

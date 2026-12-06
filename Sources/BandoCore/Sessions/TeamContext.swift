@@ -3,6 +3,9 @@ import Foundation
 /// Monta o contexto da equipe entregue ao agente no início da sessão
 /// (arquivo `.bando/team-<id>.md` + preâmbulo estruturado do prompt).
 public enum TeamContext {
+    /// Início da mensagem que o Bando cola no terminal de quem delegou.
+    public static let retornoPrefix = "[Bando · retorno da equipe]"
+
     public static func relativePath(teamId: String) -> String {
         ".bando/team-\(String(teamId.prefix(8))).md"
     }
@@ -87,8 +90,13 @@ public enum TeamContext {
         lines.append("Você também pode usar os comandos CLI do Bando no terminal:")
         lines.append("- `bando team show \(team.shortId)` — ver membros, papéis e estados")
         lines.append("- `bando team delegate <id-ou-papel> \"<tarefa>\" --team \(team.shortId)` — delegar tarefa para um membro")
+        lines.append("- `bando team report \"<resumo>\"`: devolve o resultado ao membro que delegou a tarefa")
         lines.append("- `bando team add \(team.shortId) --role \"<papel>\" --agent <agente> --provider <provider> --model <modelo> --responsibilities \"<escopo>\" --prompt \"<tarefa>\"` — criar novo especialista na equipe")
         lines.append("- `bando team output <id-ou-papel> --team \(team.shortId)` — ler últimas linhas do terminal de outro membro")
+        lines.append("")
+        lines.append("## Como a resposta volta")
+        lines.append("- **Quem delega:** delegue a todos os membros de uma vez (`team_delegate` com o campo `tasks`), encerre a sua vez e espere. Quando um membro termina, o Bando cola o resultado no seu terminal como uma mensagem iniciada por `\(retornoPrefix)`. Não fique consultando o estado nem repetindo `team_read_output` em laço; use essa ferramenta só quando faltar detalhe.")
+        lines.append("- **Quem recebe a tarefa:** trabalhe e termine com um resumo curto do resultado (o que fez, arquivos, pendências). O Bando devolve o fim do seu terminal ao delegante quando você encerra a vez. Para mandar um texto exato, rode `bando team report \"<resumo>\"`.")
         lines.append("")
         return lines.joined(separator: "\n")
     }
@@ -116,8 +124,50 @@ public enum TeamContext {
         if let base = basePrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !base.isEmpty {
             parts.append("Tarefa:\n\(base)")
         } else if session.isOrchestrator {
-            parts.append("Analise o objetivo e coordene a equipe ativamente: envie tarefas concretas aos especialistas conectados usando `team_delegate` (ou `bando team delegate`), acompanhe a execução com `team_read_output` (ou `bando team output`) e consolide os resultados.")
+            parts.append("Analise o objetivo e coordene a equipe ativamente: envie tarefas concretas aos especialistas conectados usando `team_delegate` (ou `bando team delegate`), com várias tarefas de uma vez quando forem independentes. Depois encerre a sua vez: o resultado de cada especialista volta sozinho ao seu terminal numa mensagem `\(retornoPrefix)`. Consolide os resultados; use `team_read_output` só quando precisar de mais detalhe.")
         }
         return parts.joined(separator: "\n\n")
+    }
+
+    // MARK: - Retorno entre agentes
+
+    /// Fim do terminal sem a moldura do agente: tira linhas vazias e as que só
+    /// têm traços de caixa, e limita linhas e caracteres (fica o final, onde está a resposta).
+    public static func cleanTail(_ screen: String, maxLines: Int = 28, maxChars: Int = 1800) -> String {
+        let decoration = CharacterSet(charactersIn: "─━│┃┌┐└┘├┤┬┴┼╭╮╰╯═║╔╗╚╝╠╣╦╩╬▀▄█▌▐ \t\u{00A0}")
+        var lines = screen
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { String($0).replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) }
+            .filter { line in
+                !line.isEmpty && !line.unicodeScalars.allSatisfy { decoration.contains($0) }
+            }
+        if lines.count > maxLines { lines = Array(lines.suffix(maxLines)) }
+        var text = lines.joined(separator: "\n")
+        if text.count > maxChars {
+            text = "…" + String(text.suffix(maxChars))
+        }
+        return text
+    }
+
+    /// Mensagem colada no terminal de quem delegou, com o resultado de um ou mais membros.
+    public static func reportMessage(_ reports: [(role: String, shortId: String, status: String, summary: String?, tail: String)]) -> String {
+        var lines: [String] = []
+        let plural = reports.count > 1
+        lines.append("\(retornoPrefix) \(plural ? "Resultados das tarefas que você delegou:" : "Resultado da tarefa que você delegou:")")
+        for r in reports {
+            lines.append("")
+            lines.append("▸ \(r.role) (`\(r.shortId)`) · \(r.status)")
+            if let summary = r.summary, !summary.isEmpty {
+                lines.append(summary)
+            } else if r.tail.isEmpty {
+                lines.append("(terminal sem saída visível)")
+            } else {
+                lines.append("Fim do terminal:")
+                lines.append(r.tail)
+            }
+        }
+        lines.append("")
+        lines.append("Continue o plano: delegue o próximo passo com `team_delegate` ou consolide o resultado. Para mais linhas de um membro, use `team_read_output`.")
+        return lines.joined(separator: "\n")
     }
 }

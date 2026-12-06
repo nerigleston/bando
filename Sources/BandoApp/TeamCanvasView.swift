@@ -28,7 +28,8 @@ struct TeamCanvasView: View {
 
     private let minZoom: CGFloat = 0.25
     private let maxZoom: CGFloat = 2.5
-    private let pulseWindowSeconds: TimeInterval = 12.0
+    /// Quanto tempo uma troca recente continua destacada na ligação.
+    private let pulseWindowSeconds: TimeInterval = 8.0
     private let expandedSize = CGSize(width: 390, height: 290)
     private let collapsedSize = CGSize(width: 320, height: 124)
 
@@ -186,33 +187,28 @@ struct TeamCanvasView: View {
                         }
                         .onEnded { _ in panStart = nil })
 
-                // Arestas (fios estáticos sempre leves; camada animada montada só quando ativa).
-                let animateEdges = controlActiveState == .key
-                    && shouldAnimateEdges(edges: edges, members: members, now: pulseClock)
+                // Ligações: o caminho ortogonal de cada uma é calculado uma vez por desenho
+                // e serve às linhas, às bolinhas animadas e aos rótulos.
+                let wires = wireLayouts(edges: edges, members: members)
+                // Fora de foco a animação para (0% de CPU); fios estáticos ficam sempre.
+                let animateEdges = controlActiveState == .key && wires.contains {
+                    edgeAnimationState(edge: $0.edge, from: $0.from, to: $0.to, now: pulseClock) != nil
+                }
                 Canvas { ctx, _ in
-                    for edge in edges {
-                        guard let from = members.first(where: { $0.id == edge.fromSessionId }),
-                              let to = members.first(where: { $0.id == edge.toSessionId }) else { continue }
-                        let start = outputPortScreenPoint(for: from)
-                        let end = inputPortScreenPoint(for: to)
-                        let anim = edgeAnimationState(edge: edge, from: from, to: to, now: pulseClock)
-                        let active = from.status == .working || to.status == .working || (anim?.pulsing ?? false)
-                        let color = edgeColor(edge, active: active, waiting: from.status == .waiting || to.status == .waiting)
-                        let reverseArrow = edge.lastDirection == .reverse || edge.lastDirection == .bidirectional
+                    for wire in wires {
+                        let anim = edgeAnimationState(edge: wire.edge, from: wire.from, to: wire.to, now: pulseClock)
                         drawWire(
                             in: &ctx,
-                            from: start,
-                            to: end,
-                            color: color,
-                            dashed: edge.kind == .delegate,
-                            active: active,
-                            reverseArrow: reverseArrow
+                            path: wire.points,
+                            color: edgeColor(wire.edge, to: wire.to, animation: anim),
+                            active: anim != nil,
+                            reverseArrow: wire.edge.lastDirection == .reverse || wire.edge.lastDirection == .bidirectional
                         )
                     }
                     if let fromId = connectingFromId,
                        let from = members.first(where: { $0.id == fromId }) {
-                        let start = outputPortScreenPoint(for: from)
-                        drawWire(in: &ctx, from: start, to: connectingCursor, color: p.accent, dashed: true, active: true, reverseArrow: false)
+                        drawWire(in: &ctx, path: previewPath(from: from, cursor: connectingCursor, members: members),
+                                 color: p.accent, active: true, reverseArrow: false)
                     }
                 }
                 .allowsHitTesting(false)
@@ -221,19 +217,10 @@ struct TeamCanvasView: View {
                     TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
                         Canvas { ctx, _ in
                             let now = timeline.date
-                            for edge in edges {
-                                guard let from = members.first(where: { $0.id == edge.fromSessionId }),
-                                      let to = members.first(where: { $0.id == edge.toSessionId }) else { continue }
-                                guard let anim = edgeAnimationState(edge: edge, from: from, to: to, now: now) else { continue }
-                                drawBeads(
-                                    in: &ctx,
-                                    from: outputPortScreenPoint(for: from),
-                                    to: inputPortScreenPoint(for: to),
-                                    forward: anim.forward,
-                                    reverse: anim.reverse,
-                                    speed: anim.speed,
-                                    now: now
-                                )
+                            for wire in wires {
+                                guard let anim = edgeAnimationState(edge: wire.edge, from: wire.from, to: wire.to, now: now) else { continue }
+                                drawBeads(in: &ctx, path: wire.points, forward: anim.forward, reverse: anim.reverse,
+                                          speed: anim.speed, now: now)
                             }
                         }
                     }
@@ -241,32 +228,21 @@ struct TeamCanvasView: View {
                     .allowsHitTesting(false)
                 }
 
+                // Reavalia as trocas recentes na hora em que cada uma deixa de ser recente
+                // (dorme até o próximo vencimento; não confere em intervalo fixo).
                 Color.clear
                     .frame(width: 0, height: 0)
                     .task(id: pulseExpirationKey(edges: edges)) {
-                        pulseClock = Date()
-                        if let deadline = latestPulseDeadline(edges: edges, now: pulseClock) {
-                            let delay = max(0.05, deadline.timeIntervalSinceNow)
-                            try? await Task.sleep(for: .seconds(delay))
+                        while !Task.isCancelled {
                             pulseClock = Date()
+                            guard let next = nextPulseDeadline(edges: edges, now: pulseClock) else { return }
+                            try? await Task.sleep(for: .seconds(max(0.05, next.timeIntervalSinceNow)))
                         }
                     }
                     .onChange(of: model.canvasFocusEpoch) { _, _ in pulseClock = Date() }
-                    .onChange(of: edges) { _, _ in pulseClock = Date() }
                     .onChange(of: members.map(\.status)) { _, _ in pulseClock = Date() }
 
-                // Rótulos clicáveis no ponto médio das arestas.
-                ForEach(edges) { edge in
-                    if let from = members.first(where: { $0.id == edge.fromSessionId }),
-                       let to = members.first(where: { $0.id == edge.toSessionId }) {
-                        let mid = midPoint(outputPortScreenPoint(for: from), inputPortScreenPoint(for: to))
-                        let isPulsing = isEdgePulsing(edge, now: pulseClock)
-                        EdgeBadge(edge: edge, isPulsing: isPulsing) { model.disconnectTeamEdge(edge.id) }
-                            .position(mid)
-                    }
-                }
-
-                // Cartões dos nós (com TerminalPane ao vivo dentro de cada nó ativo).
+                // Cartões dos nós (com terminal ao vivo dentro de cada nó ativo).
                 ForEach(members) { session in
                     let size = nodeScreenSize(for: session)
                     let origin = nodeScreenOrigin(for: session)
@@ -320,6 +296,15 @@ struct TeamCanvasView: View {
                     )
                     .id("canvas-node-\(session.id)")
                     .offset(x: origin.x, y: origin.y)
+                }
+
+                // Rótulos clicáveis sobre o caminho de cada ligação.
+                let anchors = OrthogonalRouter.labelAnchors(for: wires.map(\.route))
+                ForEach(Array(wires.enumerated()), id: \.element.id) { index, wire in
+                    EdgeBadge(edge: wire.edge, isPulsing: isEdgePulsing(wire.edge, now: pulseClock)) {
+                        model.disconnectTeamEdge(wire.edge.id)
+                    }
+                    .position(CGPoint(x: anchors[index].x, y: anchors[index].y))
                 }
 
                 // Meta do objetivo no canto superior esquerdo (discreto).
@@ -457,13 +442,76 @@ struct TeamCanvasView: View {
         return CGPoint(x: r.minX, y: r.midY)
     }
 
-    func midPoint(_ a: CGPoint, _ b: CGPoint) -> CGPoint {
-        CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+    func routeRect(for s: Session) -> RouteRect {
+        let r = nodeScreenRect(for: s)
+        return RouteRect(x: r.minX, y: r.minY, width: r.width, height: r.height)
     }
 
-    func edgeColor(_ edge: TeamEdgeRecord, active: Bool, waiting: Bool) -> Color {
-        if waiting { return StateColor.waiting }
-        if active { return p.accent }
+    /// Ligação já traçada em coordenadas da tela.
+    struct WireLayout: Identifiable {
+        let edge: TeamEdgeRecord
+        let from: Session
+        let to: Session
+        let route: [RoutePoint]
+        let points: [CGPoint]
+        var id: String { edge.id }
+
+        init(edge: TeamEdgeRecord, from: Session, to: Session, route: [RoutePoint]) {
+            self.edge = edge
+            self.from = from
+            self.to = to
+            self.route = route
+            self.points = route.map { CGPoint(x: $0.x, y: $0.y) }
+        }
+    }
+
+    /// Traça todas as ligações com ângulos de 90 graus. Ligações entre o mesmo par de nós
+    /// ganham faixas lado a lado para não ficarem uma sobre a outra.
+    func wireLayouts(edges: [TeamEdgeRecord], members: [Session]) -> [WireLayout] {
+        let byId = Dictionary(members.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        func pair(_ e: TeamEdgeRecord) -> String { [e.fromSessionId, e.toSessionId].sorted().joined(separator: "|") }
+        let groups = Dictionary(grouping: edges, by: pair)
+        let stub = max(14, OrthogonalRouter.stub * zoom)
+        let margin = max(18, OrthogonalRouter.margin * zoom)
+        let rects = Dictionary(members.map { ($0.id, routeRect(for: $0)) }, uniquingKeysWith: { first, _ in first })
+        return edges.compactMap { edge in
+            guard let from = byId[edge.fromSessionId], let to = byId[edge.toSessionId] else { return nil }
+            let group = groups[pair(edge)] ?? [edge]
+            let index = group.firstIndex { $0.id == edge.id } ?? 0
+            let start = outputPortScreenPoint(for: from)
+            let end = inputPortScreenPoint(for: to)
+            let route = OrthogonalRouter.route(
+                from: RoutePoint(x: start.x, y: start.y),
+                to: RoutePoint(x: end.x, y: end.y),
+                source: routeRect(for: from),
+                target: routeRect(for: to),
+                lane: OrthogonalRouter.laneOffset(index: index, count: group.count),
+                stub: stub,
+                margin: margin,
+                obstacles: rects.filter { $0.key != from.id && $0.key != to.id }.map(\.value)
+            )
+            return WireLayout(edge: edge, from: from, to: to, route: route)
+        }
+    }
+
+    /// Linha que segue o cursor enquanto o usuário arrasta a porta de saída.
+    func previewPath(from: Session, cursor: CGPoint, members: [Session]) -> [CGPoint] {
+        let start = outputPortScreenPoint(for: from)
+        let route = OrthogonalRouter.route(
+            from: RoutePoint(x: start.x, y: start.y),
+            to: RoutePoint(x: cursor.x, y: cursor.y),
+            source: routeRect(for: from),
+            target: RouteRect(x: cursor.x, y: cursor.y, width: 0, height: 0),
+            stub: max(14, OrthogonalRouter.stub * zoom),
+            margin: max(18, OrthogonalRouter.margin * zoom),
+            obstacles: members.filter { $0.id != from.id }.map(routeRect)
+        )
+        return route.map { CGPoint(x: $0.x, y: $0.y) }
+    }
+
+    func edgeColor(_ edge: TeamEdgeRecord, to: Session, animation: EdgeAnimationState?) -> Color {
+        if to.status == .waiting { return StateColor.waiting }
+        if animation != nil { return p.accent }
         let interacted = edge.interactionCount > 0
         switch edge.kind {
         case .delegate: return p.secondary.opacity(interacted ? 0.85 : 0.6)
@@ -472,39 +520,42 @@ struct TeamCanvasView: View {
         }
     }
 
-    func drawWire(in ctx: inout GraphicsContext, from: CGPoint, to: CGPoint, color: Color, dashed: Bool, active: Bool, reverseArrow: Bool) {
-        let dx = max(abs(to.x - from.x) * 0.5, 60)
-        var path = Path()
-        path.move(to: from)
-        path.addCurve(to: to, control1: CGPoint(x: from.x + dx, y: from.y), control2: CGPoint(x: to.x - dx, y: to.y))
-        let style = StrokeStyle(lineWidth: active ? 2.4 : 1.7, lineCap: .round, dash: dashed ? [6, 5] : [])
-        ctx.stroke(path, with: .color(color), style: style)
+    /// Linha contínua só com retas e cantos de 90 graus (junta em esquadro, sem curva),
+    /// com a seta na entrada do destino.
+    func drawWire(in ctx: inout GraphicsContext, path points: [CGPoint], color: Color, active: Bool, reverseArrow: Bool) {
+        guard points.count > 1, let tip = points.last, let origin = points.first else { return }
+        var line = Path()
+        line.addLines(points)
+        ctx.stroke(line, with: .color(color), style: StrokeStyle(
+            lineWidth: active ? 2.4 : 1.8, lineCap: .butt, lineJoin: .miter, miterLimit: 8))
 
-        // Ponta da seta na entrada do nó destino.
-        let arrowLen: CGFloat = 8
-        let tip = to
+        // Todo caminho entra no destino pela esquerda e sai da origem pela direita.
+        let arrowLen: CGFloat = 9
+        let half: CGFloat = 5
         var head = Path()
         head.move(to: tip)
-        head.addLine(to: CGPoint(x: tip.x - arrowLen, y: tip.y - 4.5))
-        head.addLine(to: CGPoint(x: tip.x - arrowLen, y: tip.y + 4.5))
+        head.addLine(to: CGPoint(x: tip.x - arrowLen, y: tip.y - half))
+        head.addLine(to: CGPoint(x: tip.x - arrowLen, y: tip.y + half))
         head.closeSubpath()
         ctx.fill(head, with: .color(color))
 
-        // Ponta sutil de retorno no nó de origem quando houve resposta/leitura reversa.
+        // Ponta de retorno na origem quando a última troca voltou por esta ligação.
         if reverseArrow {
             var rev = Path()
-            rev.move(to: from)
-            rev.addLine(to: CGPoint(x: from.x + arrowLen, y: from.y - 4.0))
-            rev.addLine(to: CGPoint(x: from.x + arrowLen, y: from.y + 4.0))
+            rev.move(to: origin)
+            rev.addLine(to: CGPoint(x: origin.x + arrowLen, y: origin.y - half))
+            rev.addLine(to: CGPoint(x: origin.x + arrowLen, y: origin.y + half))
             rev.closeSubpath()
-            ctx.fill(rev, with: .color(StateColor.cyan.opacity(0.9)))
+            ctx.fill(rev, with: .color(StateColor.cyan.opacity(0.95)))
         }
     }
 
-    private struct EdgeAnimationState {
+    struct EdgeAnimationState {
         let forward: Bool
         let reverse: Bool
+        /// Pontos por segundo.
         let speed: Double
+        /// true na troca recente; false no andamento de uma tarefa já entregue.
         let pulsing: Bool
     }
 
@@ -513,89 +564,59 @@ struct TeamCanvasView: View {
         return now.timeIntervalSince(lastAt) < pulseWindowSeconds
     }
 
-    private func latestPulseDeadline(edges: [TeamEdgeRecord], now: Date) -> Date? {
+    /// Próximo momento em que uma troca recente deixa de ser recente.
+    private func nextPulseDeadline(edges: [TeamEdgeRecord], now: Date) -> Date? {
         edges
             .compactMap(\.lastActivityAt)
             .map { $0.addingTimeInterval(pulseWindowSeconds) }
             .filter { $0 > now }
-            .max()
+            .min()
     }
 
     private func pulseExpirationKey(edges: [TeamEdgeRecord]) -> String {
         edges.map { "\($0.id):\($0.lastActivityAt?.timeIntervalSince1970 ?? 0):\($0.interactionCount)" }.joined(separator: "|")
     }
 
-    private func shouldAnimateEdges(edges: [TeamEdgeRecord], members: [Session], now: Date) -> Bool {
-        edges.contains { edge in
-            guard let from = members.first(where: { $0.id == edge.fromSessionId }),
-                  let to = members.first(where: { $0.id == edge.toSessionId }) else { return false }
-            return edgeAnimationState(edge: edge, from: from, to: to, now: now) != nil
+    /// O que a ligação mostra agora. Só anima o que aconteceu de fato entre os dois nós:
+    /// - troca recente (delegação, leitura ou retorno), no sentido em que ocorreu;
+    /// - tarefa entregue e ainda em andamento no destino, devagar e para frente.
+    /// Um nó trabalhando sozinho não acende as ligações dele.
+    func edgeAnimationState(edge: TeamEdgeRecord, from: Session, to: Session, now: Date) -> EdgeAnimationState? {
+        let direction = edge.lastDirection
+        if isEdgePulsing(edge, now: now), let direction {
+            return EdgeAnimationState(
+                forward: direction == .forward || direction == .bidirectional,
+                reverse: direction == .reverse || direction == .bidirectional,
+                speed: 120,
+                pulsing: true
+            )
         }
+        if to.status == .working, edge.lastActivityAt != nil, direction == .forward || direction == .bidirectional {
+            return EdgeAnimationState(forward: true, reverse: false, speed: 55, pulsing: false)
+        }
+        return nil
     }
 
-    private func edgeAnimationState(edge: TeamEdgeRecord, from: Session, to: Session, now: Date) -> EdgeAnimationState? {
-        let pulsing = isEdgePulsing(edge, now: now)
-        let working = from.status == .working || to.status == .working
-        guard pulsing || working else { return nil }
-
-        let dir = edge.lastDirection
-        var forward = dir == .forward || dir == .bidirectional
-        var reverse = dir == .reverse || dir == .bidirectional
-
-        // Enquanto um ou ambos os nós estão trabalhando mesmo sem direção registrada ainda,
-        // indica o sentido ativo do trabalho na aresta.
-        if from.status == .working && to.status == .working {
-            forward = true
-            reverse = true
-        } else if !forward && !reverse {
-            if to.status == .working {
-                forward = true
-            } else if from.status == .working {
-                reverse = true
+    /// Bolinhas que andam pelo caminho da ligação, na velocidade e espaçamento
+    /// constantes (ligação comprida não anda mais rápido que a curta).
+    private func drawBeads(in ctx: inout GraphicsContext, path points: [CGPoint], forward: Bool, reverse: Bool, speed: Double, now: Date) {
+        let route = points.map { RoutePoint(x: $0.x, y: $0.y) }
+        let total = OrthogonalRouter.length(of: route)
+        guard total > 8 else { return }
+        let count = max(2, Int((total / 110).rounded()))
+        let gap = total / Double(count)
+        let travel = now.timeIntervalSinceReferenceDate * speed
+        for i in 0..<count {
+            let offset = travel + Double(i) * gap
+            if forward {
+                let d = offset.truncatingRemainder(dividingBy: total)
+                let pt = OrthogonalRouter.point(on: route, atDistance: d)
+                drawSingleBead(in: &ctx, at: CGPoint(x: pt.x, y: pt.y), color: p.accent)
             }
-        }
-        guard forward || reverse else { return nil }
-        return EdgeAnimationState(
-            forward: forward,
-            reverse: reverse,
-            speed: pulsing ? 0.55 : 0.28,
-            pulsing: pulsing
-        )
-    }
-
-    private func bezierPoint(from: CGPoint, to: CGPoint, t: CGFloat) -> CGPoint {
-        let dx = max(abs(to.x - from.x) * 0.5, 60)
-        let c1 = CGPoint(x: from.x + dx, y: from.y)
-        let c2 = CGPoint(x: to.x - dx, y: to.y)
-        let u = 1 - t
-        let uu = u * u
-        let tt = t * t
-        let uuu = uu * u
-        let ttt = tt * t
-        let x = uuu * from.x + 3 * uu * t * c1.x + 3 * u * tt * c2.x + ttt * to.x
-        let y = uuu * from.y + 3 * uu * t * c1.y + 3 * u * tt * c2.y + ttt * to.y
-        return CGPoint(x: x, y: y)
-    }
-
-    private func drawBeads(in ctx: inout GraphicsContext, from: CGPoint, to: CGPoint, forward: Bool, reverse: Bool, speed: Double, now: Date) {
-        let elapsed = now.timeIntervalSinceReferenceDate * speed
-        let beadOffsets: [Double] = [0.0, 0.33, 0.66]
-
-        if forward {
-            for offset in beadOffsets {
-                let raw = (elapsed + offset).truncatingRemainder(dividingBy: 1.0)
-                let t = CGFloat(raw < 0 ? raw + 1 : raw)
-                let pt = bezierPoint(from: from, to: to, t: t)
-                drawSingleBead(in: &ctx, at: pt, color: p.accent)
-            }
-        }
-
-        if reverse {
-            for offset in beadOffsets {
-                let raw = (elapsed + offset + 0.16).truncatingRemainder(dividingBy: 1.0)
-                let t = CGFloat(1.0 - (raw < 0 ? raw + 1 : raw))
-                let pt = bezierPoint(from: from, to: to, t: t)
-                drawSingleBead(in: &ctx, at: pt, color: StateColor.cyan)
+            if reverse {
+                let d = total - (offset + gap / 2).truncatingRemainder(dividingBy: total)
+                let pt = OrthogonalRouter.point(on: route, atDistance: d)
+                drawSingleBead(in: &ctx, at: CGPoint(x: pt.x, y: pt.y), color: StateColor.cyan)
             }
         }
     }
@@ -635,15 +656,29 @@ struct TeamCanvasView: View {
 
 // MARK: - Cartão do Nó com Terminal ao Vivo
 
+/// Nó do Canvas. O cartão é desenhado em coordenadas da tela.
+///
+/// Escala: até `readableScale` (80%) de zoom, cabeçalho, rodapé e terminal diminuem por igual e o
+/// terminal mantém as mesmas colunas e linhas. Abaixo disso a letra para de diminuir (continua a
+/// 80%, uns 9,6 pt) e o nó segue encolhendo: o terminal mostra menos colunas e linhas, e a letra
+/// fica cada vez maior em relação ao nó. Quando não cabe um terminal legível, o nó vira um cartão
+/// compacto e desanexa o terminal (o tmux segue rodando).
+///
+/// O cabeçalho, o rodapé e o resumo são montados e ampliados com `scaleEffect`; o terminal (uma
+/// view do AppKit) usa `ZoomedTerminalPane`, que escala por dentro. A grade do terminal só muda
+/// depois que o zoom assenta, para o tmux não redimensionar a cada passo do gesto.
 private struct TeamNodeCard: View {
     @Environment(AppModel.self) private var model
     @Environment(\.palette) private var p
 
     let session: Session
     let team: TeamRecord
+    /// Fora da área visível o nó mostra o resumo e solta o terminal.
     let onScreen: Bool
+    /// Quadro na tela: tamanho a 100% vezes o zoom.
     let size: CGSize
     let baseOrigin: CGPoint
+    /// Tamanho a 100%.
     let baseSize: CGSize
     let zoom: CGFloat
     let collapsed: Bool
@@ -658,55 +693,55 @@ private struct TeamNodeCard: View {
     let onConnectDragChanged: (CGPoint) -> Void
     let onConnectDragEnded: (CGPoint) -> Void
 
+    static let headerHeight: CGFloat = 44
+    static let footerHeight: CGFloat = 22
+    static let terminalPadX: CGFloat = 8
+    static let terminalPadY: CGFloat = 6
+    /// Abaixo deste zoom a letra deixa de diminuir.
+    static let readableScale: CGFloat = 0.8
+    /// Menor terminal que vale mostrar, em pontos da tela.
+    static let minTerminal = CGSize(width: 150, height: 64)
+
     @State private var dragStartOrigin: CGPoint?
     @State private var hovering = false
+    /// Último zoom que ficou parado; a grade do terminal segue este valor, não o do gesto em andamento.
+    @State private var settledZoom: CGFloat?
+
+    /// Medidas na tela para um zoom: escala da letra, quadro do nó, área do terminal e área entre cabeçalho e rodapé.
+    private struct Layout {
+        let scale: CGFloat
+        let size: CGSize
+        let terminal: CGSize
+        let content: CGSize
+    }
+
+    private func layout(at z: CGFloat) -> Layout {
+        let e = max(z, Self.readableScale)
+        let size = CGSize(width: baseSize.width * z, height: baseSize.height * z)
+        let content = CGSize(width: size.width, height: size.height - (Self.headerHeight + Self.footerHeight) * e)
+        let terminal = CGSize(width: size.width - 2 * Self.terminalPadX * e, height: content.height - 2 * Self.terminalPadY * e)
+        return Layout(scale: e, size: size, terminal: terminal, content: content)
+    }
 
     var body: some View {
         let canAttach = model.canAttach(session)
-        let showLiveTerminal = canAttach && !collapsed && onScreen
+        let now = layout(at: zoom)
+        let wantsTerminal = canAttach && !collapsed
+        let tooSmall = wantsTerminal
+            ? (now.terminal.width < Self.minTerminal.width || now.terminal.height < Self.minTerminal.height)
+            : now.content.height < 36 * now.scale
+        let showLiveTerminal = wantsTerminal && !tooSmall && onScreen
         let border = borderStyle
 
-        VStack(spacing: 0) {
-            // Cabeçalho arrastável do nó.
-            header(canAttach: canAttach)
-            Rectangle().fill(p.border).frame(height: 1)
-
-            if showLiveTerminal, let tmux = try? Tmux(server: session.tmuxServer) {
-                TerminalPane(
-                    argv: tmux.attachCommand(session.tmuxName),
-                    cwd: session.worktreePath,
-                    theme: model.theme,
-                    fontSize: max(Double((model.fontSize - 1) * zoom), 8),
-                    focused: isSelected,
-                    onFocus: onSelect
-                )
-                .id("canvas-term-\(session.id)")
-                .padding(.horizontal, 8).padding(.vertical, 6)
-                .background(model.theme?.background.color ?? p.panel)
+        Group {
+            if tooSmall {
+                overviewBody
             } else {
-                summaryBody
-            }
-
-            if let lastComm = model.latestTeamInteraction(for: session.id, in: team.id),
-               let detail = lastComm.detail, !detail.isEmpty {
-                Rectangle().fill(p.border).frame(height: 1)
-                HStack(spacing: 5) {
-                    Image(systemName: lastComm.kind == "team-return" ? "checkmark.circle.fill" : (lastComm.kind == "team-read" ? "eye.fill" : "arrow.turn.down.right"))
-                        .font(.system(size: 9))
-                        .foregroundStyle(lastComm.kind == "team-read" ? StateColor.cyan : (lastComm.kind == "team-return" ? StateColor.working : p.accent))
-                    Text(detail)
-                        .font(.system(size: 10))
-                        .foregroundStyle(p.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    Text(relativeTime(lastComm.at))
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(p.tertiary)
+                VStack(spacing: 0) {
+                    scaled(height: Self.headerHeight, scale: now.scale) { header(canAttach: canAttach) }
+                    content(live: showLiveTerminal, layout: now)
+                    scaled(height: Self.footerHeight, scale: now.scale) { footer }
                 }
-                .padding(.horizontal, 9)
-                .frame(height: 22)
-                .background(p.panel.opacity(0.6))
             }
         }
         .frame(width: size.width, height: size.height)
@@ -716,7 +751,7 @@ private struct TeamNodeCard: View {
         .shadow(color: .black.opacity(isSelected ? 0.3 : 0.14), radius: isSelected ? 12 : 6, y: 3)
         // Alças de redimensionamento nas 4 bordas e nos 4 cantos.
         .overlay {
-            if !collapsed && canAttach {
+            if !collapsed && canAttach && !tooSmall {
                 NodeResizeHandles(
                     baseOrigin: baseOrigin,
                     baseSize: baseSize,
@@ -752,14 +787,86 @@ private struct TeamNodeCard: View {
         }
         .onHover { hovering = $0 }
         .onTapGesture { onSelect() }
+        .task(id: zoom) {
+            guard settledZoom != zoom else { return }
+            try? await Task.sleep(for: .milliseconds(180))
+            if !Task.isCancelled { settledZoom = zoom }
+        }
+    }
+
+    /// Monta `content` na escala `scale` (largura lógica = largura da tela dividida pela escala) e amplia para o quadro da tela.
+    private func scaled<C: View>(height: CGFloat, scale: CGFloat, @ViewBuilder _ content: () -> C) -> some View {
+        content()
+            .frame(width: size.width / scale, height: height)
+            .scaleEffect(scale, anchor: .topLeading)
+            .frame(width: size.width, height: height * scale, alignment: .topLeading)
+            .clipped()
+    }
+
+    @ViewBuilder
+    private func content(live: Bool, layout now: Layout) -> some View {
+        if live, let tmux = try? Tmux(server: session.tmuxServer) {
+            // Grade do terminal: da medida do último zoom parado. Durante o gesto o desenho só
+            // escala (o `ZoomHostView` usa a razão entre o quadro e esta grade).
+            let settled = layout(at: settledZoom ?? zoom)
+            let logical = CGSize(
+                width: max(settled.terminal.width / settled.scale, 40),
+                height: max(settled.terminal.height / settled.scale, 40)
+            )
+            ZoomedTerminalPane(
+                argv: tmux.attachCommand(session.tmuxName),
+                cwd: session.worktreePath,
+                theme: model.theme,
+                fontSize: max(Double(model.fontSize - 1), 9),
+                focused: isSelected,
+                onFocus: onSelect,
+                logicalSize: logical,
+                zoom: now.scale
+            )
+            .id("canvas-term-\(session.id)")
+            .frame(width: max(now.terminal.width, 1), height: max(now.terminal.height, 1))
+            .frame(width: now.content.width, height: max(now.content.height, 1))
+            .background(model.theme?.background.color ?? p.panel)
+        } else {
+            scaled(height: max(now.content.height, 1) / now.scale, scale: now.scale) { summaryBody }
+        }
+    }
+
+    private var runtimeText: String {
+        let agentName = model.config?.agents[session.agent]?.name ?? session.agent
+        let providerName = session.provider.flatMap { model.config?.providers[$0]?.name ?? $0 }
+        return [agentName, providerName, session.model].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private var statusChip: some View {
+        let color = StateColor.dot(session.status) ?? p.tertiary
+        return Text(StateColor.label(session.status))
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6).padding(.vertical, 2)
+            .background(Capsule().fill(color.opacity(0.14)))
+            .lineLimit(1)
+    }
+
+    /// Arrastar o nó. A distância vem em pontos da tela e volta ao plano do Canvas dividida pelo zoom.
+    private var dragGesture: some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .named("teamCanvas"))
+            .onChanged { g in
+                if dragStartOrigin == nil { dragStartOrigin = baseOrigin }
+                let start = dragStartOrigin!
+                onDragChanged(Double(start.x) + Double(g.translation.width / zoom),
+                              Double(start.y) + Double(g.translation.height / zoom))
+            }
+            .onEnded { g in
+                let start = dragStartOrigin ?? baseOrigin
+                dragStartOrigin = nil
+                onDragEnded(Double(start.x) + Double(g.translation.width / zoom),
+                            Double(start.y) + Double(g.translation.height / zoom))
+            }
     }
 
     func header(canAttach: Bool) -> some View {
-        let agentName = model.config?.agents[session.agent]?.name ?? session.agent
-        let providerName = session.provider.flatMap { model.config?.providers[$0]?.name ?? $0 }
-        let runtimeText = [agentName, providerName, session.model].compactMap { $0 }.joined(separator: " · ")
-
-        return HStack(spacing: 6) {
+        HStack(spacing: 6) {
             if session.isOrchestrator {
                 Image(systemName: "crown.fill")
                     .font(.system(size: 11))
@@ -788,12 +895,7 @@ private struct TeamNodeCard: View {
             }
             Spacer(minLength: 4)
             ContextRing(session: session).scaleEffect(0.8).fixedSize()
-            Text(StateColor.label(session.status))
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(StateColor.dot(session.status) ?? p.tertiary)
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(Capsule().fill((StateColor.dot(session.status) ?? p.tertiary).opacity(0.14)))
-                .lineLimit(1)
+            statusChip
             if hovering || isSelected {
                 HStack(spacing: 1) {
                     if canAttach {
@@ -815,22 +917,73 @@ private struct TeamNodeCard: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(height: 44)
+        .frame(height: Self.headerHeight)
+        .background(p.card)
+        .overlay(alignment: .bottom) { Rectangle().fill(p.border).frame(height: 1) }
+        .contentShape(Rectangle())
+        .gesture(dragGesture)
+        .onTapGesture(count: 2) { model.openAlone(session.id) }
+        .onTapGesture { onSelect() }
+    }
+
+    /// Última comunicação em que este nó participou, de qualquer lado. A linha tem altura
+    /// fixa: o terminal acima não muda de tamanho quando a primeira comunicação chega.
+    private var footer: some View {
+        let last = model.latestTeamInteraction(for: session.id, in: team.id)
+        return HStack(spacing: 5) {
+            if let last {
+                let flow = TeamFlowStyle.of(last, me: session.id, palette: p)
+                Image(systemName: flow.symbol)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(flow.color)
+                Text(last.detail ?? last.kind)
+                    .font(.system(size: 10))
+                    .foregroundStyle(p.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Text(relativeTime(last.at))
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(p.tertiary)
+            } else {
+                Text("Sem comunicação ainda")
+                    .font(.system(size: 10))
+                    .foregroundStyle(p.tertiary)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 9)
+        .frame(height: Self.footerHeight)
+        .background(p.panel.opacity(0.6))
+        .overlay(alignment: .top) { Rectangle().fill(p.border).frame(height: 1) }
+    }
+
+    /// Nó pequeno demais para um terminal legível: nome, estado e modelo em letra de tamanho fixo na tela.
+    private var overviewBody: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 5) {
+                if session.isOrchestrator {
+                    Image(systemName: "crown.fill").font(.system(size: 11)).foregroundStyle(StateColor.waiting)
+                }
+                StatusIcon(status: session.status, size: 12)
+                Text(session.roleTitle ?? session.name)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.text)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+            }
+            Text(runtimeText)
+                .font(.system(size: 10.5))
+                .foregroundStyle(p.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            statusChip
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(p.card)
         .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("teamCanvas"))
-            .onChanged { g in
-                if dragStartOrigin == nil { dragStartOrigin = baseOrigin }
-                let start = dragStartOrigin!
-                onDragChanged(Double(start.x) + Double(g.translation.width / zoom),
-                              Double(start.y) + Double(g.translation.height / zoom))
-            }
-            .onEnded { g in
-                let start = dragStartOrigin ?? baseOrigin
-                dragStartOrigin = nil
-                onDragEnded(Double(start.x) + Double(g.translation.width / zoom),
-                            Double(start.y) + Double(g.translation.height / zoom))
-            })
+        .gesture(dragGesture)
         .onTapGesture(count: 2) { model.openAlone(session.id) }
         .onTapGesture { onSelect() }
     }
@@ -1061,6 +1214,28 @@ private struct TeamNodeInspector: View {
 
 // MARK: - Helpers visuais do Canvas
 
+/// Ícone e cor de uma comunicação do ponto de vista de um nó: seta para fora quando ele enviou,
+/// para dentro quando recebeu.
+private enum TeamFlowStyle {
+    static func of(_ event: SessionEvent, me: String, palette p: UIPalette) -> (symbol: String, color: Color) {
+        let isSubject = event.sessionId == me
+        // O evento fica no membro sobre quem a ação recaiu; `peerId` é o outro lado.
+        // delegação e leitura: o membro recebeu (delegado) ou foi lido; retorno: o membro enviou.
+        let outgoing: Bool
+        switch event.kind {
+        case "team-return", "team-report": outgoing = isSubject
+        default: outgoing = !isSubject
+        }
+        let color: Color
+        switch event.kind {
+        case "team-read": color = StateColor.cyan
+        case "team-return", "team-report", "team-handoff": color = StateColor.working
+        default: color = p.accent
+        }
+        return (outgoing ? "arrow.up.right" : "arrow.down.left", color)
+    }
+}
+
 private struct TeamCommunicationFeed: View {
     @Environment(\.palette) private var p
     let events: [SessionEvent]
@@ -1152,7 +1327,7 @@ private struct TeamCommunicationFeed: View {
         switch kind {
         case "team-delegate": return p.accent
         case "team-read": return StateColor.cyan
-        case "team-return", "team-handoff": return StateColor.working
+        case "team-return", "team-report", "team-handoff": return StateColor.working
         default: return p.secondary
         }
     }

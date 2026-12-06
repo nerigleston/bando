@@ -199,22 +199,63 @@ public final class TeamMcpBridge: @unchecked Sendable {
     }
 
     private func toolDelegate(_ args: [String: Any]) throws -> String {
-        guard let member = args["member"] as? String, !member.isEmpty,
-              let task = args["task"] as? String, !task.isEmpty else {
-            throw BandoError.invalid("Campos obrigatórios: member e task")
+        var jobs: [(member: String, task: String)] = []
+        if let tasks = args["tasks"] as? [[String: Any]], !tasks.isEmpty {
+            for item in tasks {
+                guard let member = item["member"] as? String, !member.isEmpty,
+                      let task = item["task"] as? String, !task.isEmpty else {
+                    throw BandoError.invalid("Cada item de tasks precisa de member e task")
+                }
+                jobs.append((member, task))
+            }
+        } else if let member = args["member"] as? String, !member.isEmpty,
+                  let task = args["task"] as? String, !task.isEmpty {
+            jobs.append((member, task))
+        } else {
+            throw BandoError.invalid("Informe member e task, ou tasks com vários itens")
         }
-        guard !Self.isCommandText(task) else {
+        // Texto que o terminal do agente trataria como comando vale para cada tarefa de `tasks`.
+        for job in jobs where Self.isCommandText(job.task) {
             throw BandoError.invalid("A tarefa não pode começar com \"!\" ou \"/\": o terminal do agente rodaria como comando.")
         }
-        let updated = try teamService.delegate(to: member, inTeam: teamId, task: task, fromSessionId: sessionId)
-        return jsonString([
-            "id": updated.id,
-            "shortId": updated.shortId,
-            "role": updated.roleTitle ?? updated.name,
-            "status": updated.status.rawValue,
-            "delivered": true,
-            "hint": "Tarefa enviada ao terminal de \(updated.roleTitle ?? updated.name). Use team_read_output após alguns segundos para conferir o andamento.",
-        ])
+
+        // Membros diferentes recebem ao mesmo tempo (cada entrega leva cerca de 1 s no tmux);
+        // várias tarefas para o mesmo membro seguem em ordem para as colagens não se misturarem.
+        let groups = Dictionary(grouping: jobs.enumerated().map { (index: $0.offset, job: $0.element) }) {
+            $0.job.member.lowercased()
+        }.values.map { Array($0) }
+        let results = DelegationResults(count: jobs.count)
+        DispatchQueue.concurrentPerform(iterations: groups.count) { g in
+            for entry in groups[g] {
+                do {
+                    let updated = try teamService.delegate(to: entry.job.member, inTeam: teamId, task: entry.job.task, fromSessionId: sessionId)
+                    results.set(entry.index, [
+                        "id": updated.id,
+                        "shortId": updated.shortId,
+                        "role": updated.roleTitle ?? updated.name,
+                        "status": updated.status.rawValue,
+                        "delivered": true,
+                    ])
+                } catch {
+                    results.set(entry.index, [
+                        "member": entry.job.member,
+                        "delivered": false,
+                        "error": error.localizedDescription,
+                    ])
+                }
+            }
+        }
+        let all = results.values
+        let delivered = all.filter { ($0["delivered"] as? Bool) == true }
+        if delivered.isEmpty, let message = all.first?["error"] as? String {
+            throw BandoError.invalid(message)
+        }
+        let hint = "Entregue. O resultado volta sozinho ao seu terminal quando cada membro terminar (mensagem \(TeamContext.retornoPrefix)). Encerre a sua vez e espere; não consulte o estado em laço."
+        if all.count == 1, var only = all.first {
+            only["hint"] = hint
+            return jsonString(only)
+        }
+        return jsonString(["results": all, "hint": hint])
     }
 
     private func toolReadOutput(_ args: [String: Any]) throws -> String {
@@ -298,13 +339,24 @@ public final class TeamMcpBridge: @unchecked Sendable {
             ],
             [
                 "name": "team_delegate",
-                "description": "Envia ou delega uma nova tarefa para um membro existente da equipe (inicia se estiver parado ou envia no terminal se ativo).",
+                "description": "Envia ou delega tarefa a membros existentes da equipe (inicia se estiver parado ou envia no terminal se ativo). Para vários membros, use `tasks` numa só chamada: as entregas saem em paralelo. O resultado volta sozinho ao seu terminal quando o membro terminar, então encerre a vez e espere.",
                 "inputSchema": [
                     "type": "object",
-                    "required": ["member", "task"],
                     "properties": [
-                        "member": ["type": "string", "description": "ID, prefixo, roleId ou nome do papel do membro."],
-                        "task": ["type": "string", "description": "Instrução ou tarefa a executar."],
+                        "member": ["type": "string", "description": "ID, prefixo, roleId ou nome do papel do membro (com `task`)."],
+                        "task": ["type": "string", "description": "Instrução ou tarefa a executar (com `member`)."],
+                        "tasks": [
+                            "type": "array",
+                            "description": "Várias tarefas de uma vez, uma por membro.",
+                            "items": [
+                                "type": "object",
+                                "required": ["member", "task"],
+                                "properties": [
+                                    "member": ["type": "string", "description": "ID, prefixo, roleId ou nome do papel do membro."],
+                                    "task": ["type": "string", "description": "Instrução ou tarefa a executar."],
+                                ],
+                            ],
+                        ],
                     ],
                 ],
             ],
@@ -332,5 +384,23 @@ public final class TeamMcpBridge: @unchecked Sendable {
                 ],
             ],
         ]
+    }
+}
+
+/// Resultados das entregas feitas em paralelo, guardados na ordem pedida.
+private final class DelegationResults: @unchecked Sendable {
+    private let lock = NSLock()
+    private var items: [[String: Any]]
+
+    init(count: Int) { items = Array(repeating: [:], count: count) }
+
+    func set(_ index: Int, _ value: [String: Any]) {
+        lock.lock(); defer { lock.unlock() }
+        items[index] = value
+    }
+
+    var values: [[String: Any]] {
+        lock.lock(); defer { lock.unlock() }
+        return items
     }
 }

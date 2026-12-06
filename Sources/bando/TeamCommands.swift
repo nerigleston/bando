@@ -8,7 +8,7 @@ struct Team: ParsableCommand {
         subcommands: [
             NewTeam.self, ListTeams.self, ShowTeam.self, TemplatesTeam.self,
             AddMember.self, ConnectTeam.self, DisconnectTeam.self,
-            DelegateTeam.self, OutputTeam.self, StartTeam.self, StopTeam.self, RemoveTeam.self,
+            DelegateTeam.self, ReportTeam.self, OutputTeam.self, StartTeam.self, StopTeam.self, RemoveTeam.self,
         ],
         defaultSubcommand: ListTeams.self
     )
@@ -250,6 +250,24 @@ struct Team: ParsableCommand {
             let updated = try teamSvc.delegate(to: member, inTeam: teamId, task: task,
                                                fromSessionId: ProcessInfo.processInfo.environment["BANDO_SESSION_ID"])
             print("\(updated.shortId)  \(updated.roleTitle ?? updated.name) · \(updated.status.label)")
+        }
+    }
+
+    struct ReportTeam: ParsableCommand {
+        static let configuration = CommandConfiguration(
+            commandName: "report",
+            abstract: "Devolve o resultado da tarefa a quem a delegou (usa BANDO_SESSION_ID)."
+        )
+        @Argument(help: "Resumo do resultado: o que fez, arquivos alterados, pendências.") var summary: String
+        @Option(name: .long, help: "Sessão que reporta (usa BANDO_SESSION_ID se omitido).") var session: String?
+
+        func run() throws {
+            let service = try makeService()
+            guard let id = session ?? ProcessInfo.processInfo.environment["BANDO_SESSION_ID"], !id.isEmpty else {
+                throw ValidationError("Rode de dentro de uma sessão de equipe ou informe --session")
+            }
+            let member = try TeamService(service: service).report(fromSessionId: try service.store.findSession(id).id, summary: summary)
+            print("registrado: \(member.shortId) \(member.roleTitle ?? member.name). O Bando entrega a quem delegou ao fim da vez.")
         }
     }
 

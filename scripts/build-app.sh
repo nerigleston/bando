@@ -10,6 +10,11 @@
 #                          no nome, liga hardened runtime e carimbo de tempo (notarização);
 #                          com certificado próprio, assina sem eles (a validação de
 #                          bibliotecas recusaria o Sparkle sem Team ID).
+#   BANDO_BUNDLE_ID        identificador do app (padrão: io.github.nerigleston.bando). Use outro
+#                          (ex.: io.github.nerigleston.bando.dev) em builds de teste: o macOS guarda
+#                          as permissões (Documentos, microfone) por identificador e assinatura, e um
+#                          build com assinatura diferente do app instalado, mas o mesmo identificador,
+#                          volta a pedir permissão a cada abertura.
 #   BANDO_CONFIGURATION    debug | release (padrão: release)
 #   BANDO_UNIVERSAL=1      binário universal arm64 + x86_64 (precisa do Xcode completo)
 set -euo pipefail
@@ -19,7 +24,7 @@ CONF="${BANDO_CONFIGURATION:-release}"
 VERSION="${BANDO_VERSION:-$(sed -n 's/.*current = "\(.*\)".*/\1/p' Sources/BandoCore/Version.swift)}"
 BUILD="${BANDO_BUILD:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 IDENTITY="${BANDO_SIGN_IDENTITY:--}"
-BUNDLE_ID="io.github.nerigleston.bando"
+BUNDLE_ID="${BANDO_BUNDLE_ID:-io.github.nerigleston.bando}"
 
 # Universal: compila cada arquitetura separada e junta com lipo. Pedir as duas
 # de uma vez (--arch arm64 --arch x86_64) usa o build do Xcode, que não resolve
