@@ -514,7 +514,7 @@ public final class SessionService: @unchecked Sendable {
     public func transition(_ id: String, to status: SessionStatus, kind: String = "status",
                            detail: String? = nil, exitCode: Int? = nil) throws {
         let now = Date()
-        let changed: Session? = try store.pool.write { db in
+        let changed: (session: Session, previous: SessionStatus)? = try store.pool.write { db in
             guard var s = try Session.fetchOne(db, key: id) else { return nil }
             // Parada pelo usuário não vira erro quando o supervisor morre em seguida.
             if s.status == .stopped && (status == .error || status == .exited) && kind == "exit" { return nil }
@@ -530,10 +530,10 @@ public final class SessionService: @unchecked Sendable {
             try s.update(db)
             var e = SessionEvent(sessionId: id, kind: kind, status: status, detail: detail, at: now)
             try e.insert(db)
-            return previous == status ? nil : s
+            return previous == status ? nil : (s, previous)
         }
         ChangeNotifier.post()
-        guard let s = changed else { return }
+        guard let (s, previous) = changed else { return }
 
         switch status {
         case .waiting:
@@ -544,16 +544,25 @@ public final class SessionService: @unchecked Sendable {
             UserNotifier.notify(title: "\(s.name) falhou", body: detail ?? "código \(exitCode ?? -1)", paths: paths)
         default: break
         }
-        if s.teamId != nil, [.review, .idle, .waiting, .exited].contains(status),
-           kind != "reconcile", kind != "stop" {
-            TeamService(service: self).recordMemberTurnReturn(sessionId: s.id)
+        if s.teamId != nil, kind != "reconcile", kind != "stop" {
+            let teamSvc = TeamService(service: self)
+            // Retorno só quando uma vez de trabalho termina de verdade: sair de "iniciando"
+            // para "ocioso" ou marcar como visto (review → idle) não devolve nada a ninguém.
+            if previous == .working, [.review, .idle, .waiting, .exited, .error].contains(status) {
+                teamSvc.recordMemberTurnReturn(sessionId: s.id)
+                if status != .waiting { teamSvc.deliverReportIfDue(memberId: s.id) }
+            }
+            // Quem ficou pronto para ler recebe os retornos que esperavam por ele.
+            if TeamService.readyStatuses.contains(status) {
+                teamSvc.flushPendingReports(for: s.id)
+            }
         }
         if status.releasesDependents { try startDependents(of: id) }
     }
 
-    public func record(_ id: String, kind: String, detail: String? = nil) throws {
+    public func record(_ id: String, kind: String, detail: String? = nil, peer: String? = nil) throws {
         try store.pool.write { db in
-            var e = SessionEvent(sessionId: id, kind: kind, detail: detail)
+            var e = SessionEvent(sessionId: id, kind: kind, detail: detail, peerId: peer)
             try e.insert(db)
         }
     }
@@ -587,6 +596,10 @@ public final class SessionService: @unchecked Sendable {
                     try start(child, mode: .handoff(handoffPrompt))
                 } else {
                     try start(child, mode: .fresh)
+                    // Sequência sem repasse: o Canvas também mostra o pai liberando o filho.
+                    if let parent, let teamId = child.teamId, parent.teamId == teamId {
+                        teamSvc.recordFlow(teamId: teamId, from: parent.id, to: child.id)
+                    }
                 }
             } catch {
                 try? transition(child.id, to: .error, kind: "start-failed", detail: error.localizedDescription)

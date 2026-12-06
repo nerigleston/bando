@@ -147,6 +147,8 @@ struct AgentSwitcherPanel: View {
             provider = session.provider ?? "default"
             modelName = session.model ?? providerModels.first ?? ""
             handoff = model.handoffDefault
+            // A CLI pode ter sido atualizada fora do app desde a última leitura.
+            model.refreshAvailability(minimumAge: 30)
         }
     }
 
@@ -212,6 +214,7 @@ struct AgentSwitcherPanel: View {
     /// Roda o comando num Terminal à parte, à vista (instalar ou atualizar).
     func runInTerminal(_ command: String?) {
         guard let cmd = command else { return }
+        model.noteCliChangeStarted()
         close()
         let script = "tell application \"Terminal\" to do script \"\(cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\""
         NSAppleScript(source: script)?.executeAndReturnError(nil)
@@ -246,6 +249,7 @@ struct AgentOption: View {
                     }
                     Text(item.isInstalled ? (item.version ?? "instalado") : "Não instalado")
                         .font(.system(size: 11)).foregroundStyle(p.tertiary).lineLimit(1)
+                        .help(item.path ?? "")
                 }
                 Spacer()
                 if let update {

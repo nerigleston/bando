@@ -517,11 +517,18 @@ public final class TeamService: @unchecked Sendable {
     }
 
     /// Delega uma tarefa para um nó da equipe: envia no tmux se vivo, ou inicia/retoma com a tarefa.
+    ///
+    /// Quando o próprio agente delega (`fromSessionId` informado), o Bando passa a
+    /// esperar o fim da vez do membro e cola o resultado no terminal de quem
+    /// delegou (ver `deliverReportIfDue`). Delegar pela interface não cria essa espera.
     @discardableResult
     public func delegate(to ref: String, inTeam teamId: String, task: String, fromSessionId: String? = nil) throws -> Session {
         let target = try findMember(ref, inTeam: teamId)
         let cleanTask = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanTask.isEmpty else { throw BandoError.invalid("A tarefa delegada não pode ficar vazia") }
+        if let fromSessionId, fromSessionId == target.id {
+            throw BandoError.invalid("Um membro não delega tarefa para si mesmo")
+        }
 
         let senderId = fromSessionId
             ?? (try? store.sessions(inTeam: teamId))?.first(where: { $0.isOrchestrator && $0.id != target.id })?.id
@@ -529,48 +536,191 @@ public final class TeamService: @unchecked Sendable {
         let targetLabel = target.roleTitle ?? target.name
         let routeLabel = senderLabel.map { "\($0) → \(targetLabel)" } ?? targetLabel
 
-        let tmux = try? Tmux(server: target.tmuxServer)
-        if let tmux, tmux.hasSession(target.tmuxName), target.status.isLive {
-            // Se o nó acabou de subir e ainda está inicializando o TUI, aguarda brevemente antes de enviar teclas.
-            if target.status == .starting {
-                for _ in 0..<6 {
-                    let current = try? store.session(target.id)?.status
-                    if current != .starting { break }
-                    Thread.sleep(forTimeInterval: 0.45)
-                }
-            }
-            let busy = (try? service.config.agent(target.agent))?.busy.flatMap { try? Regex($0) }
-            try tmux.sendInstruction(target.tmuxName, text: cleanTask, busy: busy)
-            try service.record(target.id, kind: "message", detail: String(cleanTask.prefix(200)))
-            let summary = "\(routeLabel): \(cleanTask.replacingOccurrences(of: "\n", with: " ").prefix(140))"
-            try service.record(target.id, kind: "team-delegate", detail: summary)
-            let latestStatus = (try? store.session(target.id)?.status) ?? target.status
-            if latestStatus != .working {
-                try? service.transition(target.id, to: .working, kind: "team-delegate", detail: summary)
-            }
-            if let senderId { recordFlow(teamId: teamId, from: senderId, to: target.id) }
-            return try store.session(target.id) ?? target
+        let summary = "\(routeLabel): \(cleanTask.replacingOccurrences(of: "\n", with: " ").prefix(140))"
+
+        let live = (try? Tmux(server: target.tmuxServer))?.hasSession(target.tmuxName) == true && target.status.isLive
+        // Digitar numa pergunta de permissão pode aprovar algo sem o usuário ver.
+        if fromSessionId != nil, live, target.status == .waiting {
+            throw BandoError.invalid("\(targetLabel) está esperando uma permissão ou resposta do usuário. Peça ao usuário para responder no terminal dele antes de delegar.")
         }
 
-        // Nunca iniciou ainda: grava como prompt e inicia do zero com contexto completo.
-        let neverStarted = !(try store.events(sessionId: target.id)).contains(where: { $0.kind == "start" || $0.kind == "resume" })
-        try store.pool.write { db in
-            guard var fresh = try Session.fetchOne(db, key: target.id) else { return }
-            if neverStarted { fresh.prompt = cleanTask }
-            fresh.updatedAt = Date()
-            try fresh.update(db)
+        // O Canvas reage primeiro: a entrega no tmux leva cerca de 1 s.
+        if let senderId {
+            ensureLink(teamId: teamId, from: senderId, to: target.id)
+            recordFlow(teamId: teamId, from: senderId, to: target.id)
         }
-        let updated = try store.session(target.id) ?? target
-        syncContextFiles(teamId: teamId)
-        if neverStarted {
-            try service.start(updated, mode: .fresh)
-        } else {
-            try service.start(updated, mode: .handoff(cleanTask))
+        try service.record(target.id, kind: "team-delegate", detail: summary, peer: senderId)
+        ChangeNotifier.post()
+        if let fromSessionId { setReportTo(target.id, to: fromSessionId) }
+
+        do {
+            if live {
+                // Nó que acabou de subir: espera o estado sair de "iniciando" (o aviso do banco acorda na hora).
+                if target.status == .starting {
+                    _ = ChangeWaiter.wait(timeout: 8) { (try? store.session(target.id)?.status) != .starting }
+                }
+                // Instrução de equipe: colada, com reforço do Enter se o texto ficar parado na caixa de entrada.
+                let busy = (try? service.config.agent(target.agent))?.busy.flatMap { try? Regex($0) }
+                try Tmux(server: target.tmuxServer).sendInstruction(target.tmuxName, text: cleanTask, busy: busy)
+                try service.record(target.id, kind: "message", detail: String(cleanTask.prefix(200)))
+                let latestStatus = (try? store.session(target.id)?.status) ?? target.status
+                if latestStatus != .working {
+                    try? service.transition(target.id, to: .working, kind: "team-task",
+                                            detail: senderLabel.map { "tarefa de \($0)" })
+                }
+                return try store.session(target.id) ?? target
+            }
+
+            // Nunca iniciou ainda: grava como prompt e inicia do zero com contexto completo.
+            let neverStarted = !(try store.events(sessionId: target.id)).contains(where: { $0.kind == "start" || $0.kind == "resume" })
+            try store.pool.write { db in
+                guard var fresh = try Session.fetchOne(db, key: target.id) else { return }
+                if neverStarted { fresh.prompt = cleanTask }
+                fresh.updatedAt = Date()
+                try fresh.update(db)
+            }
+            let updated = try store.session(target.id) ?? target
+            syncContextFiles(teamId: teamId)
+            if neverStarted {
+                try service.start(updated, mode: .fresh)
+            } else {
+                try service.start(updated, mode: .handoff(cleanTask))
+            }
+            return try store.session(target.id) ?? updated
+        } catch {
+            // Não entregou: ninguém espera retorno de uma tarefa que não chegou.
+            if fromSessionId != nil { setReportTo(target.id, to: nil) }
+            throw error
         }
-        let summary = "\(routeLabel): \(cleanTask.replacingOccurrences(of: "\n", with: " ").prefix(140))"
-        try service.record(target.id, kind: "team-delegate", detail: summary)
-        if let senderId { recordFlow(teamId: teamId, from: senderId, to: target.id) }
-        return try store.session(target.id) ?? updated
+    }
+
+    /// Liga `from` a `to` como delegação quando ainda não há ligação entre os dois,
+    /// para a conversa aparecer no Canvas. Ligação removida de propósito volta
+    /// quando um agente delega mesmo assim: o Canvas mostra o que acontece.
+    func ensureLink(teamId: String, from: String, to: String) {
+        guard let edges = try? store.edges(inTeam: teamId) else { return }
+        let linked = edges.contains {
+            ($0.fromSessionId == from && $0.toSessionId == to) || ($0.fromSessionId == to && $0.toSessionId == from)
+        }
+        if !linked { _ = try? connect(teamId: teamId, from: from, to: to, kind: .delegate) }
+    }
+
+    // MARK: - Retorno automático ao delegante
+
+    /// Estados em que o membro terminou o que estava fazendo.
+    static let finishedStatuses: Set<SessionStatus> = [.review, .idle, .exited, .error]
+    /// Estados em que o receptor está no prompt, pronto para receber texto.
+    static let readyStatuses: Set<SessionStatus> = [.review, .idle]
+
+    func setReportTo(_ memberId: String, to receiverId: String?) {
+        try? store.pool.write { db in
+            try db.execute(sql: "UPDATE session SET reportTo = ? WHERE id = ?", arguments: [receiverId, memberId])
+        }
+    }
+
+    /// O membro terminou a vez: se alguém espera o retorno, entrega agora (ou assim
+    /// que o delegante estiver pronto para receber).
+    public func deliverReportIfDue(memberId: String) {
+        guard let member = try? store.session(memberId), let receiverId = member.reportTo,
+              Self.finishedStatuses.contains(member.status) else { return }
+        flushReports(to: receiverId)
+    }
+
+    /// O receptor ficou pronto: entrega o que ficou pendente para ele, numa só mensagem.
+    public func flushPendingReports(for receiverId: String) {
+        flushReports(to: receiverId)
+    }
+
+    /// Texto exato que o membro mandou por `bando team report` desde a última delegação recebida.
+    func latestSummary(of member: Session) -> String? {
+        let events = (try? store.events(forSessionIds: [member.id], kinds: ["team-delegate", "team-summary"], limit: 30)) ?? []
+        // A busca também traz eventos em que o membro é o outro lado (`peerId`): só valem os dele.
+        for e in events where e.sessionId == member.id {
+            if e.kind == "team-delegate" { return nil }
+            if e.kind == "team-summary" { return e.detail }
+        }
+        return nil
+    }
+
+    private func flushReports(to receiverId: String) {
+        guard let receiver = try? store.session(receiverId), let teamId = receiver.teamId else { return }
+        let pending = ((try? store.sessions(inTeam: teamId)) ?? [])
+            .filter { $0.reportTo == receiverId && Self.finishedStatuses.contains($0.status) }
+        guard !pending.isEmpty else { return }
+
+        // Delegante fora do ar: ninguém lê o retorno.
+        guard receiver.status.isLive, let tmux = try? Tmux(server: receiver.tmuxServer), tmux.hasSession(receiver.tmuxName) else {
+            for m in pending { setReportTo(m.id, to: nil) }
+            return
+        }
+        // Ocupado ou com pergunta aberta: o texto cairia no meio do trabalho ou na pergunta.
+        // O retorno fica guardado e sai quando o delegante voltar ao prompt.
+        guard Self.readyStatuses.contains(receiver.status) else { return }
+
+        // Reserva de cada membro de forma atômica: o hook do membro e o do delegante
+        // podem rodar juntos e não podem entregar duas vezes.
+        var claimed: [Session] = []
+        for m in pending {
+            let won = (try? store.pool.write { db -> Bool in
+                try db.execute(sql: "UPDATE session SET reportTo = NULL WHERE id = ? AND reportTo = ?", arguments: [m.id, receiverId])
+                return db.changesCount == 1
+            }) ?? false
+            if won { claimed.append(m) }
+        }
+        guard !claimed.isEmpty else { return }
+
+        let reports = claimed.map { m -> (role: String, shortId: String, status: String, summary: String?, tail: String) in
+            let summary = latestSummary(of: m)
+            var tail = ""
+            if summary == nil, let t = try? Tmux(server: m.tmuxServer), t.hasSession(m.tmuxName) {
+                tail = TeamContext.cleanTail(t.capture(m.tmuxName, lines: 60))
+            }
+            let fresh = (try? store.session(m.id)) ?? m
+            return (m.roleTitle ?? m.name, m.shortId, fresh.status.label, summary, tail)
+        }
+        do {
+            // Várias linhas coladas: usa o envio das equipes, que reforça o Enter se o texto ficar parado.
+            let busy = (try? service.config.agent(receiver.agent))?.busy.flatMap { try? Regex($0) }
+            let message = TeamContext.reportMessage(reports)
+            try tmux.sendInstruction(receiver.tmuxName, text: message, busy: busy)
+            try service.record(receiver.id, kind: "message", detail: String(message.prefix(200)))
+            let receiverLabel = receiver.roleTitle ?? receiver.name
+            for m in claimed {
+                try? service.record(m.id, kind: "team-report", detail: "\(m.roleTitle ?? m.name) → \(receiverLabel): resultado entregue", peer: receiver.id)
+            }
+            ChangeNotifier.post()
+        } catch {
+            for m in claimed { setReportTo(m.id, to: receiverId) }
+        }
+    }
+
+    /// O membro manda um resumo exato ao delegante (comando `bando team report`).
+    /// A entrega acontece quando ele termina a vez, ou na hora se já terminou.
+    @discardableResult
+    public func report(fromSessionId memberId: String, summary: String) throws -> Session {
+        let clean = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { throw BandoError.invalid("O resumo não pode ficar vazio") }
+        guard let member = try store.session(memberId), let teamId = member.teamId else {
+            throw BandoError.notFound("membro da equipe \(memberId)")
+        }
+        var receiverId = member.reportTo
+        if receiverId == nil {
+            // Ninguém delegou por ferramenta (tarefa inicial ou do usuário): vai para quem delega a este nó.
+            let edges = try store.edges(inTeam: teamId)
+            let members = try store.sessions(inTeam: teamId)
+            receiverId = edges.first(where: { $0.toSessionId == memberId && $0.kind == .delegate })?.fromSessionId
+                ?? members.first(where: { $0.isOrchestrator && $0.id != memberId })?.id
+        }
+        guard let receiverId, receiverId != memberId else {
+            throw BandoError.invalid("Não há para quem enviar o retorno: ninguém delegou tarefa a este membro")
+        }
+        try service.record(memberId, kind: "team-summary", detail: clean)
+        if member.reportTo == nil { setReportTo(memberId, to: receiverId) }
+        let finished = Self.finishedStatuses.contains(member.status)
+        if finished { recordMemberTurnReturn(sessionId: memberId) }
+        deliverReportIfDue(memberId: memberId)
+        ChangeNotifier.post()
+        return try store.session(memberId) ?? member
     }
 
     /// Registra leitura de saída/resultado de `targetId` por `callerId` (fluxo de volta no Canvas).
@@ -581,7 +731,7 @@ public final class TeamService: @unchecked Sendable {
         if let reader = try? store.session(receiver), let target = try? store.session(targetId) {
             let readerLabel = reader.roleTitle ?? reader.name
             let targetLabel = target.roleTitle ?? target.name
-            try? service.record(targetId, kind: "team-read", detail: "\(readerLabel) leu saída de \(targetLabel)")
+            try? service.record(targetId, kind: "team-read", detail: "\(readerLabel) leu saída de \(targetLabel)", peer: receiver)
             ChangeNotifier.post()
         }
         recordFlow(teamId: teamId, from: targetId, to: receiver)
@@ -592,7 +742,11 @@ public final class TeamService: @unchecked Sendable {
     public func recordMemberTurnReturn(sessionId: String) {
         guard let s = try? store.session(sessionId), let teamId = s.teamId,
               let edges = try? store.edges(inTeam: teamId) else { return }
-        let incoming = edges.filter { $0.toSessionId == sessionId }
+        // Só a delegação devolve resultado ao delegante. Em sequência e repasse os dados
+        // seguem para frente (do pai para o filho) e o pai já terminou.
+        let incoming = edges.filter {
+            $0.toSessionId == sessionId && $0.kind == .delegate && (s.reportTo == nil || $0.fromSessionId == s.reportTo)
+        }
         guard !incoming.isEmpty else { return }
         let memberLabel = s.roleTitle ?? s.name
         let targetNames = incoming.compactMap { e -> String? in
@@ -600,7 +754,7 @@ public final class TeamService: @unchecked Sendable {
             return peer.roleTitle ?? peer.name
         }
         if !targetNames.isEmpty {
-            try? service.record(sessionId, kind: "team-return", detail: "\(memberLabel) → \(targetNames.joined(separator: ", ")): concluiu turno (\(s.status.label))")
+            try? service.record(sessionId, kind: "team-return", detail: "\(memberLabel) → \(targetNames.joined(separator: ", ")): concluiu turno (\(s.status.label))", peer: incoming.first?.fromSessionId)
             ChangeNotifier.post()
         }
         for edge in incoming {

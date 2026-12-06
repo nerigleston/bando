@@ -1,5 +1,37 @@
 # Mudanças
 
+## Não lançado
+
+### Canvas da equipe
+
+- O zoom do Canvas não mexe mais no terminal. O terminal de cada nó guarda o tamanho de 100% (mesmas colunas e linhas, mesma fonte) e o zoom só amplia ou reduz o desenho, como numa imagem. Antes, cada passo de zoom mudava colunas e linhas, o tmux redimensionava a janela e o agente redesenhava a tela, e com a fonte padrão (13 pt) a letra travava em 8 pt a partir de 67% de zoom, enquanto a janela continuava encolhendo.
+- Abaixo de 80% de zoom, a letra do terminal e o texto do cabeçalho e do rodapé param de diminuir (ficam em 80%, uns 9,6 pt) e o nó segue encolhendo: o terminal mostra menos colunas e linhas, e a letra fica maior em relação ao nó. Um nó padrão (390 × 290) mostra uns 31 × 7 caracteres a 50%; um nó grande, mais. A grade do tmux só muda quando o zoom assenta (cerca de 0,2 s depois do último gesto), não a cada passo do pinça. Quando não cabe um terminal legível (menos de 150 × 64 pontos), o nó vira um cartão compacto com nome, estado e modelo em letra fixa. Nós em cartão compacto e nós fora da tela desanexam o terminal (o tmux segue rodando).
+- Ligações em linha contínua, só com retas e cantos de 90 graus, sem curva e sem tracejado. A linha sai pela direita do nó de origem e entra pela esquerda do destino. Quando o destino está atrás, a linha contorna os nós por uma faixa livre, desviando dos demais nós. Ligações entre o mesmo par correm lado a lado.
+- Bolinhas animadas seguem o caminho da ligação, com velocidade constante. O rótulo fica sobre o caminho e desliza para não cobrir outro rótulo.
+- Correções na comunicação entre nós:
+  - nó trabalhando deixava todas as ligações dele acesas e animava no sentido errado; agora só anima o que aconteceu entre os dois nós (delegação, leitura, retorno) e a tarefa entregue ainda em andamento;
+  - ligação continuava acesa até o fim da última troca da equipe inteira; agora cada ligação apaga na hora do próprio vencimento;
+  - sair de "iniciando" para "ocioso" e marcar a sessão como vista contavam como retorno ao orquestrador;
+  - sequência e repasse registravam retorno do filho ao pai; agora só a delegação devolve resultado;
+  - cada delegação aparecia duas vezes no feed;
+  - o rodapé do orquestrador nunca mostrava o que ele mesmo delegou; agora o rodapé mostra a última comunicação de qualquer lado, com seta de envio ou de recebimento;
+  - o terminal mudava de altura quando chegava a primeira comunicação; o rodapé agora tem altura fixa.
+
+### Interação entre agentes
+
+- Retorno automático: quando um membro termina a tarefa que um agente delegou, o Bando cola o resultado no terminal de quem delegou, numa mensagem `[Bando · retorno da equipe]`, sem o orquestrador consultar o estado em laço. Se o delegante está trabalhando ou com uma pergunta aberta, o retorno espera ele voltar ao prompt e sai numa mensagem só. Vale para delegação feita por `team_delegate` e por `bando team delegate`; delegar pela interface não cria espera.
+- `team_delegate` aceita `tasks` com vários membros numa chamada, e as entregas saem em paralelo (duas entregas levam o tempo de uma).
+- Comando novo `bando team report "<resumo>"`: o membro manda um resumo exato ao delegante. Sem ele, o Bando devolve o fim do terminal, sem a moldura do agente. É comando, não ferramenta MCP, porque só o orquestrador recebe a ponte.
+- Delegar a um nó que espera permissão do usuário é recusado, para o texto não aprovar nada por engano.
+- Delegação entre nós sem ligação cria a ligação de delegação no Canvas.
+- Envio ao terminal mais rápido: depois de colar, o Bando espera a tela mudar e a janela pós-colagem dos agentes passar (no mínimo 0,55 s, até 1,2 s se a tela não mudar) em vez de 0,85 s fixos, e confere o envio 0,3 s depois do Enter em vez de 0,45 s. Espera por um nó que ainda está iniciando acorda no aviso do banco, sem dormir em laço.
+- Banco: colunas `session.reportTo` e `event.peerId`, criadas por migração (o Bando faz cópia do banco antes).
+
+### CLIs dos agentes
+
+- O Bando abria uma cópia antiga da CLI quando havia duas no Mac (por exemplo uma do brew e outra do npm), mesmo com a atualizada no terminal. Ele lia o PATH com `zsh -l -c`, que não carrega o `.zshrc`, e guardava o resultado até fechar o app. Agora lê o PATH do shell de login interativo (`-l -i`), o mesmo do terminal, e esse PATH vem antes do PATH do processo (que, dentro do tmux, é o de quando o servidor subiu). Se o shell não responder em 5 s, cai no PATH de login de antes.
+- As versões das CLIs são relidas quando você abre o painel de agentes (no máximo a cada 30 s) e ao voltar para o Bando depois de mandar instalar ou atualizar uma CLI no Terminal. Antes a versão só mudava ao reabrir o app. Passar o mouse sobre a versão mostra o caminho do executável em uso.
+
 ## 0.1.44
 
 - Clique duplo na barra de cima maximiza a janela em toda a barra, e arrastar também. O espaço vazio entre os botões dos itens da barra não chegava ao macOS como barra de título, então o clique duplo só pegava nos vãos entre os itens. A ação segue a preferência do sistema (minimizar, nenhuma ou maximizar), e cliques rápidos seguidos contam como pares de clique duplo.

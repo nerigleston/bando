@@ -15,9 +15,15 @@ struct TerminalPane: NSViewRepresentable {
     var onFocus: (() -> Void)? = nil
 
     func makeNSView(context: Context) -> BandoTerminalView {
+        makeConfiguredTerminal(coordinator: context.coordinator)
+    }
+
+    /// Terminal já configurado (tema, fonte, teclado) e conectado ao tmux.
+    /// O Canvas usa o mesmo preparo, mas coloca o terminal dentro de um `ZoomHostView`.
+    func makeConfiguredTerminal(coordinator: Coordinator) -> BandoTerminalView {
         let view = BandoTerminalView(frame: .zero)
         view.workingDirectory = cwd
-        view.processDelegate = context.coordinator
+        view.processDelegate = coordinator
         // O histórico longo fica no tmux (rolagem com o mouse); o terminal local
         // só precisa de um pouco além da tela.
         view.changeScrollback(200)
@@ -34,11 +40,11 @@ struct TerminalPane: NSViewRepresentable {
             executable: argv[0], args: Array(argv.dropFirst()), environment: env,
             currentDirectory: cwd ?? FileManager.default.homeDirectoryForCurrentUser.path
         )
-        context.coordinator.appliedTheme = theme?.id
-        context.coordinator.appliedFont = fontSize
-        context.coordinator.onFocus = onFocus
-        context.coordinator.watchClicks(on: view)
-        context.coordinator.watchShiftReturn(on: view)
+        coordinator.appliedTheme = theme?.id
+        coordinator.appliedFont = fontSize
+        coordinator.onFocus = onFocus
+        coordinator.watchClicks(on: view)
+        coordinator.watchShiftReturn(on: view)
         return view
     }
 
@@ -54,7 +60,7 @@ struct TerminalPane: NSViewRepresentable {
         }
     }
 
-    private func apply(to view: BandoTerminalView) {
+    func apply(to view: BandoTerminalView) {
         view.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         guard let theme else { return }
         view.nativeBackgroundColor = theme.background.nsColor
@@ -130,6 +136,115 @@ struct TerminalPane: NSViewRepresentable {
     }
 }
 
+
+/// Terminal dentro do Canvas. Ele mantém a grade (colunas e linhas) e a fonte, e o zoom só
+/// amplia ou reduz o desenho, como numa imagem. Assim o zoom não redimensiona o tmux nem faz
+/// o agente redesenhar a tela. Quem troca a grade é o cartão, quando o zoom assenta.
+struct ZoomedTerminalPane: NSViewRepresentable {
+    let argv: [String]
+    var cwd: String?
+    var theme: ThemeDefinition?
+    var fontSize: Double = 13
+    var focused: Bool = true
+    var onFocus: (() -> Void)? = nil
+    /// Tamanho do terminal a 100%, em pontos. Não depende do zoom.
+    var logicalSize: CGSize
+    var zoom: CGFloat
+
+    private var pane: TerminalPane {
+        TerminalPane(argv: argv, cwd: cwd, theme: theme, fontSize: fontSize, focused: focused, onFocus: onFocus)
+    }
+
+    func makeNSView(context: Context) -> ZoomHostView {
+        let terminal = pane.makeConfiguredTerminal(coordinator: context.coordinator)
+        let host = ZoomHostView(terminal: terminal)
+        host.update(logicalSize: logicalSize, zoom: zoom)
+        return host
+    }
+
+    func updateNSView(_ host: ZoomHostView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onFocus = onFocus
+        host.update(logicalSize: logicalSize, zoom: zoom)
+        if coordinator.appliedTheme != theme?.id || coordinator.appliedFont != fontSize {
+            pane.apply(to: host.terminal)
+            coordinator.appliedTheme = theme?.id
+            coordinator.appliedFont = fontSize
+        }
+        if focused, host.window?.firstResponder !== host.terminal {
+            DispatchQueue.main.async { host.window?.makeFirstResponder(host.terminal) }
+        }
+    }
+
+    static func dismantleNSView(_ host: ZoomHostView, coordinator: TerminalPane.Coordinator) {
+        coordinator.stopWatching()
+        host.terminal.terminate()
+    }
+
+    func makeCoordinator() -> TerminalPane.Coordinator { TerminalPane.Coordinator() }
+}
+
+/// Contêiner que escala o terminal pelo `bounds` (o mesmo mecanismo do zoom do
+/// NSScrollView): o quadro na tela mede `logicalSize * escala`, o terminal por dentro
+/// continua com `logicalSize`. Cliques, seleção e rolagem seguem corretos porque o
+/// AppKit converte as coordenadas pela escala.
+final class ZoomHostView: NSView {
+    let terminal: BandoTerminalView
+    private var logicalSize: CGSize = .zero
+    private var appliedScale: CGFloat = 0
+
+    init(terminal: BandoTerminalView) {
+        self.terminal = terminal
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        addSubview(terminal)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func update(logicalSize: CGSize, zoom: CGFloat) {
+        if logicalSize != self.logicalSize {
+            self.logicalSize = logicalSize
+            terminal.frame = CGRect(origin: .zero, size: logicalSize)
+            applyScale()
+        }
+        sharpen(for: zoom)
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        applyScale()
+    }
+
+    /// O AppKit mantém a proporção entre quadro e `bounds` ao mudar o quadro; aqui o `bounds` volta a
+    /// ter a largura da grade, e a razão entre o quadro e a grade vira a escala. A escala é uma só
+    /// (a da largura): se o quadro tiver altura a mais ou a menos que a grade, sobra ou falta uma
+    /// faixa no topo, nunca estica a letra. Isso só acontece enquanto o zoom está em movimento.
+    private func applyScale() {
+        guard logicalSize.width > 0, logicalSize.height > 0, frame.width > 0 else { return }
+        let scale = frame.width / logicalSize.width
+        let target = CGSize(width: logicalSize.width, height: frame.height / scale)
+        if bounds.size != target { setBoundsSize(target) }
+    }
+
+    /// Com zoom acima de 100% o desenho do terminal é refeito numa resolução maior
+    /// (em degraus de meio ponto, para não redesenhar a cada passo do gesto).
+    private func sharpen(for zoom: CGFloat) {
+        let step = (min(max(zoom, 1), 3) * 2).rounded() / 2
+        guard step != appliedScale else { return }
+        appliedScale = step
+        let backing = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        terminal.layer?.contentsScale = backing * step
+        terminal.needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        appliedScale = 0
+        sharpen(for: max(frame.width / max(logicalSize.width, 1), 1))
+    }
+}
 
 /// Terminal do Bando: Cmd+clique num caminho de arquivo mostra no Finder.
 /// O SwiftTerm só abre links com esquema (https://…) e bloqueia caminhos.
